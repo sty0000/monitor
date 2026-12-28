@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
-from enum import StrEnum
+from enum import Enum
 from typing import Any, Mapping, Protocol
 
 
-class CommandCode(StrEnum):
+class CommandCode(str, Enum):
     OK = "OK"
     UNKNOWN_COMMAND = "UNKNOWN_COMMAND"
     INVALID_COMMAND = "INVALID_COMMAND"
@@ -14,6 +14,9 @@ class CommandCode(StrEnum):
     UNAUTHORIZED = "UNAUTHORIZED"
     NODE_UNREACHABLE = "NODE_UNREACHABLE"
     TIMEOUT = "TIMEOUT"
+
+    def __str__(self) -> str:
+        return self.value
 
 
 @dataclass(frozen=True)

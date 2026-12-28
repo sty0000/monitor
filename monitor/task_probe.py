@@ -108,7 +108,9 @@ def _rows(lines):
                 if not isinstance(row, dict) or not row.get('time'):
                     continue
                 stamp = row['time']
-                if stamp[-5:-4] in ('+', '-') and stamp[-4:].isdigit():
+                if stamp.endswith('Z'):
+                    stamp = stamp[:-1] + '+00:00'
+                elif stamp[-5:-4] in ('+', '-') and stamp[-4:].isdigit():
                     stamp = stamp[:-2]+':'+stamp[-2:]
                 at = datetime.fromisoformat(stamp).timestamp()
                 if row.get('ready'):
