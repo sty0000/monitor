@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import logging
+import os
 from pathlib import Path
 import re
 import secrets
@@ -12,7 +13,7 @@ from tornado import web
 
 from . import mobile
 
-KEY = Path.home() / "AppData" / "Local" / "MonitorController" / "phone.dpapi"
+KEY = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "MonitorController" / "phone.dpapi"
 COOKIE = "__Host-monitorcontroller"
 DAYS = 7
 PORT = 18899

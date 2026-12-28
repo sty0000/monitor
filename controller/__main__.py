@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -14,6 +16,47 @@ from pathlib import Path
 import yaml
 
 from . import sources, watch
+
+
+class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = False
+
+
+def acquire_single_instance(port: int):
+    """Prevent two production controllers from sharing the same loopback port and state directory."""
+    if os.name == "nt":
+        try:
+            import win32api
+            import win32event
+            import winerror
+        except ImportError:
+            return None
+        handle = win32event.CreateMutex(None, False, rf"Local\MonitorController-127.0.0.1-{port}")
+        if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+            raise SystemExit(0)
+        return handle
+    try:
+        import fcntl
+    except ImportError:
+        return None
+    watch.DATA.mkdir(parents=True, exist_ok=True)
+    lock_file = (watch.DATA / "controller.lock").open("w", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        lock_file.close()
+        raise SystemExit(0)
+    return lock_file
+
+
+def start_phone() -> None:
+    try:
+        from . import publish_phone
+
+        publish_phone.on_startup(watch.stop, watch.phone_report)
+    except Exception as exc:
+        logging.warning("phone startup failed: %s", type(exc).__name__)
+        watch.phone_report("自动发布未完成，请运行 python -m controller.publish_phone 检查")
 
 
 def demo_samples(now: int) -> dict[str, dict]:
@@ -63,13 +106,52 @@ def restore_state() -> None:
     sources_by_name = {n: [target.api.base_url if target.api else None, target.ssh, target.ssh_port]
                        for n, target in watch.TARGETS.items()}
     if watch.STATE.exists():
-        saved = json.loads(watch.STATE.read_bytes())
-        if saved.get("sources") == sources_by_name:
-            watch.state.update(saved)
-        else:
-            logging.warning("inventory changed, isolating the previous state")
-            archive = watch.DATA / f"state-{time.time_ns()}.json"
-            watch.STATE.rename(archive)
+        try:
+            saved = json.loads(watch.STATE.read_bytes())
+            if not isinstance(saved, dict):
+                raise ValueError("state root must be object")
+        except (ValueError, OSError):
+            logging.warning("corrupt state file, archiving and starting clean")
+            try:
+                watch.STATE.rename(watch.DATA / f"state-corrupt-{time.time_ns()}.json")
+            except OSError:
+                pass
+            saved = None
+        if saved is not None:
+            old_sources = saved.get("sources")
+            if old_sources == sources_by_name:
+                watch.state.update(saved)
+            else:
+                logging.warning("inventory changed, archiving previous state and clearing queued reports")
+                archive = watch.DATA / f"state-{time.time_ns()}.json"
+                watch.STATE.rename(archive)
+                old_sources_map = old_sources if isinstance(old_sources, dict) else {}
+                kept_nodes = {
+                    h: n for h, n in (saved.get("nodes") or {}).items()
+                    if h in sources_by_name and old_sources_map.get(h) == sources_by_name[h]
+                }
+                kept_manual = {
+                    h: v for h, v in (saved.get("manual_off") or {}).items()
+                    if h in sources_by_name
+                }
+                kept_plans = []
+                for p in saved.get("plans") or []:
+                    if not isinstance(p, dict):
+                        continue
+                    hosts = [h for h in p.get("hosts", []) if h in sources_by_name]
+                    if hosts:
+                        kept_plans.append(dict(p, hosts=hosts))
+                watch.state.update(
+                    nodes=kept_nodes,
+                    manual_off=kept_manual,
+                    plans=kept_plans,
+                    events=(saved.get("events") or [])[:150],
+                    delivery_log=(saved.get("delivery_log") or [])[:50],
+                    delivery=saved.get("delivery") or "",
+                    pending=[],
+                    outbox=[],
+                    reportStatus="",
+                )
     watch.state["sources"] = sources_by_name
 
 
@@ -78,6 +160,7 @@ def main(argv=None) -> None:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--nodes", type=Path, help="local YAML node inventory")
     mode.add_argument("--demo", action="store_true", help="synthetic, read-only, no agents or notifications")
+    parser.add_argument("--publish-phone", action="store_true", help="start optional Tailscale Funnel phone publisher")
     args = parser.parse_args(argv)
     watch.DEMO = args.demo
     if args.demo:
@@ -91,13 +174,18 @@ def main(argv=None) -> None:
         watch.HOSTS = list(watch.TARGETS)
     port = 18896 if args.demo else 18897
     watch.ADDR = f"127.0.0.1:{port}"
-    with ThreadingHTTPServer(("127.0.0.1", port), watch.Web) as server:
+    _instance_guard = None if args.demo else acquire_single_instance(port)
+    server_cls = ThreadingHTTPServer if args.demo else _ExclusiveThreadingHTTPServer
+    with server_cls(("127.0.0.1", port), watch.Web) as server:
         if not args.demo:
             watch.DATA.mkdir(parents=True, exist_ok=True)
             logging.basicConfig(handlers=[RotatingFileHandler(watch.DATA/"watch.log", maxBytes=500000, backupCount=2)])
             restore_state()
         worker = threading.Thread(target=_demo_loop if args.demo else watch.poll, daemon=True)
         worker.start()
+        if not args.demo and args.publish_phone:
+            watch.phone_report("正在检查 Tailscale")
+            threading.Thread(target=start_phone, name="publish-phone", daemon=True).start()
         print(f"http://{watch.ADDR}/   http://{watch.ADDR}/mobile", flush=True)
         try:
             server.serve_forever()
@@ -109,6 +197,8 @@ def main(argv=None) -> None:
             if not args.demo:
                 with watch.lock:
                     watch.save()
+            if hasattr(_instance_guard, "close"):
+                _instance_guard.close()
 
 
 if __name__ == "__main__":

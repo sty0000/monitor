@@ -468,7 +468,7 @@ const taskHtml=(t,offline,gpus)=>{
   if(missing.includes('stage'))detail.push('跨阶段速度待采样，计算 ETA 按当前阶段估计')
   if(t.pending_overhead)detail.push('已扣除当前'+(t.pending_overhead==='validation'?'验证':'保存')+'经过的时间')
  }
- const started='启动 '+stamp(t.process_started_at)+'　统计自 '+stamp(t.observed_at)+'<br>'
+ const started='启动 '+stamp(t.started_at||t.process_started_at)+'　统计自 '+stamp(t.observed_at)+'<br>'
  const accounting='活跃 '+elapsed(t.active_seconds)+'　暂停 '+elapsed(t.paused_seconds)+'　验证 '+(t.validation_estimated?'约 ':'')+elapsed(t.validation_seconds)+(t.saving_seconds?'　另存 '+elapsed(Math.round(t.saving_seconds)):'')+(t.unknown_seconds?'　缺测 '+elapsed(t.unknown_seconds):'')
  return '<div class="taskline"><b>'+esc(t.name)+'</b><div class="taskmeta"><span>'+meta+'</span><span>'+speed+'</span></div>'+progress+'<div class="taskmeta"><span>'+compute+'</span>'+wall+'</div><small>'+(detail.length?detail.join('<br>')+'<br>':'')+started+'　'+accounting+(t.loss!=null?'　loss '+esc(t.loss):'')+'</small></div>'
 }
@@ -490,7 +490,7 @@ function fmtSize(gb){
  return gb>=1024?(gb/1024).toFixed(2)+' TiB':gb.toFixed(1)+' GiB'
 }
 function disksHtml(v){
- const list=Array.isArray(v.disks)?v.disks:[]
+ const list=(Array.isArray(v.disks)?v.disks:[]).filter(d=>d&&typeof d==='object')
  if(!list.length)return '<small>磁盘 '+metric(v.disk,'%')+' · 剩 '+metric(v.free,' GiB')+'</small>'
  return '<div class="disks">'+list.map(d=>{
   const pct=Number.isFinite(d.pct)?Math.min(100,Math.max(0,d.pct)):0
@@ -547,10 +547,10 @@ function draw(){
  const port=Number.isInteger(v.ssh_port)?':'+v.ssh_port+' · ':''
  const origin=[v.source,!v.error&&!manual&&v.training_status].filter(Boolean).map(esc).join(' · ')
  const uptime=Number.isFinite(v.uptime)?Math.floor(v.uptime/3600)+' h':'—'
- const fans=(v.fan_services||[]).filter(f=>f.expected||f.state==='active')
+ const fans=(Array.isArray(v.fan_services)?v.fan_services:[]).filter(f=>f&&typeof f==='object'&&(f.expected||f.state==='active'))
  const fanBad=fans.filter(f=>f.expected&&f.state!=='active')
  const fanLine=fans.length?'　风扇服务 '+(fanBad.length?'<span class="bad">失效('+esc(fanBad.map(f=>f.unit).join(','))+')</span>':'<span class="good">正常</span>'):''
- const toggleBtn=data.demo?'':'<button style="font-size:11px;padding:2px 8px;margin-left:8px" onclick="toggleManualOff(\''+esc(v.h)+'\','+(!manual)+')">'+(manual?'取消关机标记':'标记人工关机')+'</button>'
+ const toggleBtn=data.demo?'':'<button class="manual-toggle" style="font-size:11px;padding:2px 8px;margin-left:8px" data-manual-host="'+esc(v.h)+'" data-off="'+(manual?'0':'1')+'">'+(manual?'取消关机标记':'标记人工关机')+'</button>'
  return '<article class="'+(err?'warn':'')+'"><header data-host="'+esc(v.h)+'">'+esc(v.h.replace('Server5090DV2-ECC','ECC'))+'<em class="'+(manual?'':err?'bad':run?'good':'')+'">'+esc(manual?'人工关机':v.error||problem||(!v.seen?'待采样':err?'告警':run?'有任务':'空闲'))+'</em></header>'+
  '<small>'+port+(v.host?esc(v.host)+' · ':'')+(manual||v.error?'上次在线 '+when(v.seen):'开机 '+uptime)+toggleBtn+'</small>'+
  (origin?'<small class="source">'+origin+'</small>':'')+(v.degraded&&!manual?'<small class="degraded">'+esc(v.degraded)+'</small>':'')+
@@ -560,6 +560,7 @@ function draw(){
  zeroQueues.render(nodes)
 }
 document.querySelectorAll('nav button:not(#orderOpen)').forEach((b,i)=>b.onclick=()=>{mode=i;document.querySelector('nav .on').classList.remove('on');b.classList.add('on');draw()})
+$('grid').addEventListener('click',e=>{const btn=e.target.closest('button.manual-toggle');if(btn)toggleManualOff(btn.dataset.manualHost,btn.dataset.off==='1')})
 async function refresh(){try{data=await (await fetch('/api',{signal:AbortSignal.timeout(4500)})).json();draw()}catch{if(data?.hosts){data.disconnected=true;draw()}$('status').textContent='后台未连接 · 当前为旧数据'}}
 refresh();setInterval(refresh,5000)
 </script></html>

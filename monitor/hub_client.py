@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -14,6 +15,11 @@ MAX_NODE_RESPONSE_BYTES = 2 * 1024 * 1024
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _is_loopback(base_url: str) -> bool:
+    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
 
 
 def _finite_number(value: str) -> float:
@@ -32,7 +38,10 @@ def _request_json(node: HubNode, method: str, path: str, payload: dict[str, Any]
     if node.token:
         request.add_unredirected_header("Authorization", f"Bearer {node.token}")
     try:
-        opener = urllib.request.build_opener(_NoRedirect)
+        handlers: list[Any] = [_NoRedirect]
+        if _is_loopback(node.base_url):
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
         with opener.open(request, timeout=node.timeout_seconds) as response:
             body = response.read(MAX_NODE_RESPONSE_BYTES + 1)
         if len(body) > MAX_NODE_RESPONSE_BYTES:

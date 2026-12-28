@@ -31,7 +31,7 @@ python -B -m controller --demo
 python -B -m controller --nodes controller.nodes.yaml
 ```
 
-Controller 固定监听 `127.0.0.1:18897`，包含桌面页、只读布局 `/mobile` 与状态 `/api`。不要将该端口暴露到外网。Windows 状态存放在 `%LOCALAPPDATA%\MonitorController`，与旧 ClusterWatch 的端口、计划、消息队列、密码和历史隔离。变更节点来源后，程序归档旧状态并重新开始统计。启动不自动发布手机服务。手机登录与 Windows 群机器人绑定使用 [可选依赖](../../controller/requirements.txt)，受保护的手机后端仅监听 `127.0.0.1:18899`，需另行配置 HTTPS 反代。绑定机器人会发送测试消息。
+Controller 固定监听 `127.0.0.1:18897`，包含桌面页、只读布局 `/mobile` 与状态 `/api`。不要将该端口暴露到外网。Windows 状态存放在 `%LOCALAPPDATA%\MonitorController`，与旧 ClusterWatch 的端口、计划、消息队列、密码和历史隔离。变更节点来源后，程序归档旧状态、清空待发报告队列并保留有效节点的计划与人工关机标记。启动默认不自动发布手机服务；需要自动托管 Tailscale Funnel 时可传入 `--publish-phone`，或手动执行 `python -m controller.publish_phone`、查看密码 `python -m controller.phone_access --show-password`、重载手机后端 `controller/reload-phone.ps1 -Apply`。若本机此前由旧版 ClusterWatch 在 `18799` 发布过 Funnel，切换前需先停旧服务并运行 `tailscale funnel off` 再重新发布到 `18899`。手机登录与 Windows 群机器人绑定使用 [可选依赖](../../controller/requirements.txt)，受保护的手机后端仅监听 `127.0.0.1:18899`，绑定机器人会发送测试消息。
 
 ## 训练进度和告警
 

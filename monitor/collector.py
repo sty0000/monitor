@@ -92,6 +92,8 @@ class GPUCollector:
         self.proc_root = Path(proc_root)
         self._cpu_ticks: tuple[int, int] | None = None
         self._extended_smi = True
+        self._host_extras_cache: dict[str, Any] = {}
+        self._host_extras_at: float = 0.0
         self.inventory_cache_ttl_seconds = 300
         self.driver_cache_ttl_seconds = 3600
         self._inventory_cache: tuple[float, list[dict[str, Any]]] | None = None
@@ -427,6 +429,39 @@ class GPUCollector:
             "disk": disk,
         }
 
+    def query_host_extras(self, cache_seconds: float = 60.0) -> dict[str, Any]:
+        """Collect Linux mounted disks and expected GPU fan services with a short TTL cache."""
+        if not (self.proc_root / "self").exists():
+            return {}
+        now = time.monotonic()
+        if self._host_extras_cache and (now - self._host_extras_at) < cache_seconds:
+            return dict(self._host_extras_cache)
+        try:
+            import importlib
+            import sys
+
+            mod_name = f"{__package__}.task_probe" if __package__ else "monitor.task_probe"
+            probe_mod = sys.modules.get(mod_name) or importlib.import_module(mod_name)
+        except Exception:
+            return dict(self._host_extras_cache)
+        extras: dict[str, Any] = {}
+        disk_fn = getattr(probe_mod, "disk_details", None)
+        fan_fn = getattr(probe_mod, "fan_services", None)
+        if callable(disk_fn):
+            try:
+                extras["disks"] = disk_fn()
+            except Exception:
+                pass
+        if callable(fan_fn):
+            try:
+                extras["fan_services"] = fan_fn()
+            except Exception:
+                pass
+        if extras:
+            self._host_extras_cache = extras
+            self._host_extras_at = now
+        return dict(self._host_extras_cache)
+
     def query_gpu_stats(self, timeout_seconds: int) -> list[GPUStat]:
         base = "--query-gpu=index,uuid,utilization.gpu,memory.used,power.draw,temperature.gpu"
         extended = base + ",memory.total,power.limit,fan.speed"
@@ -634,14 +669,24 @@ class GPUCollector:
         task_info: dict[str, Any] = {}
         if training_config and training_config.collect_tasks:
             try:
-                from .task_probe import collect_tasks
+                import importlib
+                import sys
+
+                mod_name = f"{__package__}.task_probe" if __package__ else "monitor.task_probe"
+                probe_mod = sys.modules.get(mod_name) or importlib.import_module(mod_name)
 
                 apps = {str(pid): "GPU" for pid in pids}
-                tasks, evaluation = collect_tasks(apps, selected_only=True) if selected else collect_tasks(apps)
+                tasks, evaluation = probe_mod.collect_tasks(apps, selected_only=True) if selected else probe_mod.collect_tasks(apps)
                 task_info = {"tasks": tasks, "evaluation": evaluation}
+                queue_fn = getattr(probe_mod, "collect_queue", None)
+                if not selected and callable(queue_fn):
+                    queue_data = queue_fn()
+                    if queue_data is not None:
+                        task_info["queue"] = queue_data
             except Exception as exc:  # Keep GPU collection available when a task disappears.
                 collector_errors["tasks"] = str(exc)
         return {
+            **self.query_host_extras(),
             **task_info,
             **self.query_host_stats(),
             "ram": system_memory.get("used_percent"),

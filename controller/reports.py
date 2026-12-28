@@ -48,7 +48,13 @@ def row(h,v):
     if v.get('error') or not v.get('seen'): return name+' · '+v.get('error','未采样')
     def val(x): return '—' if x is None else str(round(x,1))
     gpu=' / '.join(val(g[3])+'% '+val(g[2])+'°C' for g in v['gpus']) or 'GPU 未报告'
-    task=v.get('training_status') or '无任务信息'
+    status=v.get('training_status')
+    if v.get('degraded') or v.get('tasks_unavailable'):
+        task=status or '无任务信息'
+    elif status in ('RUNNING','SUSPECTED_STALLED','FAILED','COMPLETED'):
+        task=status
+    else:
+        task='空闲'
     if v['tasks']:
         t=v['tasks'][0]
         task=t['name'].split(' · ')[-1][:30]

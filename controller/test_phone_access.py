@@ -1,10 +1,14 @@
 import unittest
 import io
+import subprocess
+import sys
+from threading import Event
 from unittest.mock import Mock, patch
 
 from tornado.testing import AsyncHTTPTestCase
 
 from controller import phone_access as phone
+from controller import publish_phone as publish
 
 
 class TemporaryCopyTest(unittest.TestCase):
@@ -46,6 +50,80 @@ class TemporaryCopyTest(unittest.TestCase):
             self.copy.copy()
         self.clip.SetClipboardText.assert_not_called()
         self.clip.CloseClipboard.assert_called_once()
+
+
+class PublishTest(unittest.TestCase):
+    def test_login_after_dashboard_start(self):
+        host = "example.tail123.ts.net"
+        route = {"Web": {host+":443": {"Handlers": {"/": {"Proxy": publish.TARGET}}}},
+                 "AllowFunnel": {host+":443": True}}
+        running = {"BackendState": "Running", "Self": {"DNSName": host+"."}}
+        stop = Mock()
+        stop.is_set.return_value = False
+        report = Mock()
+        with patch.object(publish, "status", side_effect=[
+                {"BackendState": "NeedsLogin"}, running, {}, route, running, route]), \
+                patch.object(phone, "initialize"), patch.object(phone, "read_password", return_value=b"test"), \
+                patch.object(phone.mobile, "snapshot", return_value={"hosts": ["example"]}), \
+                patch.object(publish, "start_backend") as start, patch.object(publish, "enable_funnel") as enable:
+            publish.on_startup(stop, report)
+            stop.wait.assert_called_once_with(60)
+            start.assert_called_once_with(host)
+            report.assert_called_with("已配置只读访问", "https://"+host+"/")
+            publish.on_startup(stop, report)
+            self.assertEqual(start.call_count, 2)
+            enable.assert_called_once_with(True)
+
+    def test_stop_while_waiting(self):
+        stop = Event()
+        with patch.object(publish, "status", return_value={"BackendState": "Stopped"}) as check:
+            publish.on_startup(stop, lambda msg: stop.set())
+            check.assert_called_once()
+
+    def test_approval_prompt_does_not_expose_output(self):
+        link = "https://login.tailscale.com/f/funnel?node=example"
+        error = publish.FunnelApproval(("other text " + link + "\nmore text").encode())
+        self.assertEqual(error.link, link)
+        self.assertFalse(publish.FunnelApproval(b"https://example.com/").link)
+
+    def test_no_route_before_login_page_ready(self):
+        state = {"BackendState": "Running", "Self": {"DNSName": "example.tail123.ts.net."}}
+        with patch.object(publish, "status", side_effect=[state, {}]), \
+                patch.object(phone, "initialize"), patch.object(phone, "read_password", return_value=b"test"), \
+                patch.object(phone.mobile, "snapshot", return_value={"hosts": ["example"]}), \
+                patch.object(publish, "verify_local", side_effect=RuntimeError("not protected")), \
+                patch.object(publish, "enable_funnel") as enable:
+            with self.assertRaises(RuntimeError):
+                publish.publish(background=True)
+            enable.assert_not_called()
+
+    def test_no_login(self):
+        with patch.object(publish, "status", return_value={"BackendState": "NeedsLogin"}), \
+                patch.object(publish, "start_backend") as start:
+            with self.assertRaises(RuntimeError):
+                publish.main()
+            start.assert_not_called()
+
+    def test_keep_other_routes(self):
+        host = "example.tail123.ts.net"
+        key = host + ":443"
+        self.assertFalse(publish.existing({}, host))
+        config = {"Web": {key: {"Handlers": {"/": {"Proxy": publish.TARGET}}}},
+                  "AllowFunnel": {key: True}}
+        self.assertTrue(publish.existing(config, host))
+        config["Web"][key]["Handlers"]["/"]["Proxy"] = "http://127.0.0.1:18897"
+        with self.assertRaises(RuntimeError):
+            publish.existing(config, host)
+
+    def test_backend_subprocess_flags_import_controller(self):
+        proc = subprocess.run(
+            [sys.executable, "-EsB", "-c", "import importlib.util; assert importlib.util.find_spec('controller.phone_access')"],
+            cwd=publish.REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class PhoneAccessTest(AsyncHTTPTestCase):

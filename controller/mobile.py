@@ -47,8 +47,10 @@ def fmt_size(gb):
 
 
 def disk_row(d):
+    if not isinstance(d, dict):
+        return ''
     title = f"{d.get('mount', '?')} ({d.get('kind', 'Disk')})"
-    if d.get('model'):
+    if isinstance(d.get('model'), str) and d.get('model'):
         title += ' · ' + d['model']
     pct = d.get('pct')
     pct_text = f'{pct:g}%' if type(pct) in (int, float) and math.isfinite(pct) else '—'
@@ -144,7 +146,7 @@ def card(name, node):
             parts.append(prefix + '预计完成　' + stamp(task['sample_at'] + wall))
     for gpu in node.get('gpus', []):
         parts.append(gpu_row(gpu))
-    for d in node.get('disks') or []:
+    for d in (node.get('disks') if isinstance(node.get('disks'), list) else []):
         parts.append(disk_row(d))
     return ''.join(parts) + '</article>'
 
@@ -154,14 +156,16 @@ def phone_queues(nodes):
     views = []
     for name, node in nodes:
         queue = node.get('queue')
-        if not queue:
+        if not isinstance(queue, dict):
             continue
+        raw_jobs = queue.get('jobs')
         jobs = [{key: job.get(key) for key in ('tag', 'done', 'updates', 'validations')}
-                for job in queue.get('jobs', [])]
+                for job in (raw_jobs if isinstance(raw_jobs, list) else []) if isinstance(job, dict)]
         keys = ('queue_tag', 'sample_at', 'step', 'target', 'timing_stale', 'stopped',
                 'pending_overhead', 'wall_eta_seconds', 'seconds_per_update', 'validation_avg_seconds')
         tasks = [dict({key: task.get(key) for key in keys}, eta_incomplete=bool(task.get('eta_incomplete')))
-                 for task in node.get('tasks', []) if task.get('queue_tag')]
+                 for task in (node.get('tasks') if isinstance(node.get('tasks'), list) else [])
+                 if isinstance(task, dict) and task.get('queue_tag')]
         views.append(dict(h=name, seen=node.get('seen'), error=bool(node.get('error') or node.get('stale')),
                           queue=dict(jobs=jobs, launcher=bool(queue.get('launcher'))), tasks=tasks))
     return escape(json.dumps(views, separators=(',', ':'), allow_nan=False))

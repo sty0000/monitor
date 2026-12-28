@@ -65,7 +65,7 @@ def start_backend(host: str) -> None:
     pythonw = exe.with_name("pythonw.exe")
     runner = pythonw if pythonw.exists() else exe
     process = subprocess.Popen(
-        [str(runner), "-IB", "-m", "controller.phone_access", "--host", host],
+        [str(runner), "-EsB", "-m", "controller.phone_access", "--host", host],
         cwd=REPO_ROOT,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

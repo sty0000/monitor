@@ -331,3 +331,110 @@ def test_reports_exclude_stale_node_on_busy_filter(monkeypatch):
     scheduled = reports.schedule(plan, watch.snapshot_nodes(watch.state["nodes"], now), now)
     assert msg == "\n\n".join(scheduled) and "fresh" in msg and "expired" not in msg
     watch.push.assert_not_called()
+
+
+def test_malformed_extra_fields_sanitized_and_mobile_safe():
+    now = int(time.time())
+    sample = reading(now)
+    sample["disks"] = ["bad", {"mount": "/\nfake", "kind": 123, "model": None, "pct": float("inf")}, {"mount": "/data", "kind": "NVMe", "pct": 42.5, "used_gb": 100, "avail_gb": 200, "total_gb": 300}]
+    sample["fan_services"] = [None, {"unit": "gpu-fan.service\ninjected", "state": "failed\nbad", "expected": True}]
+    sample["queue"] = {"jobs": [None, {"tag": "bad-tag"}], "launcher": True}
+    sample["tasks"] = [{"name": "t", "pids": ["1"], "queue_tag": 12345}]
+    normalized = sources.normalize({"sample": sample, "protocol_version": 1}, now)
+    assert [d["mount"] for d in normalized["disks"]] == ["/ fake", "/data"]
+    assert "\n" not in normalized["fan_services"][0]["unit"]
+    assert "\n" not in normalized["fan_services"][0]["state"]
+    assert normalized["queue"] == {"error": True}
+    assert "queue_tag" not in normalized["tasks"][0]
+    html = mobile.render({"hosts": ["n1"], "updated": now, "nodes": {"n1": normalized}})
+    assert "n1" in html and "/data (NVMe)" in html
+
+
+def test_manual_off_before_first_poll_and_immediate_reprobe(monkeypatch):
+    index_html = (watch.ROOT / "index.html").read_text(encoding="utf-8")
+    assert 'class="manual-toggle"' in index_html and 'data-manual-host="' in index_html
+    assert 'onclick="toggleManualOff(' not in index_html
+    monkeypatch.setattr(watch, "HOSTS", ["cold"])
+    monkeypatch.setattr(watch, "DEMO", False)
+    watch.force_hosts.clear()
+    with serving(ThreadingHTTPServer(("127.0.0.1", 0), watch.Web)) as port:
+        monkeypatch.setattr(watch, "ADDR", f"127.0.0.1:{port}")
+        headers = {"Origin": "http://" + watch.ADDR, "X-Cluster": "watch"}
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        conn.request("POST", "/manual_off", json.dumps({"host": "cold", "off": True}), headers)
+        assert json.load(conn.getresponse())["ok"]
+        conn.close()
+        snap = watch.snapshot_nodes(watch.state["nodes"], int(time.time()))["cold"]
+        assert snap["manual_off"] is True and snap["error"] == "人工关机"
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        conn.request("POST", "/manual_off", json.dumps({"host": "cold", "off": False}), headers)
+        assert json.load(conn.getresponse())["ok"]
+        conn.close()
+        assert watch.state["nodes"]["cold"]["manual_off"] is False
+        assert "error" not in watch.state["nodes"]["cold"]
+        assert "cold" in watch.force_hosts
+
+
+def test_restore_state_preserves_plans_manual_off_and_handles_corrupt(monkeypatch):
+    from controller.__main__ import _ExclusiveThreadingHTTPServer, restore_state
+    assert _ExclusiveThreadingHTTPServer.allow_reuse_address is False
+    monkeypatch.setattr(watch, "TARGETS", {
+        "a": sources.Target("a", ssh="a"),
+        "b": sources.Target("b", ssh="b"),
+    })
+    watch.state["manual_off"] = {"a": {"at": 1, "reason": "人工关机"}}
+    watch.state["plans"] = [{"mode": "daily", "cond": "all", "hosts": ["a", "b"], "at": "09:00", "every": 60, "limit": 85, "enabled": True}]
+    watch.state["outbox"] = ["stale-page"]
+    watch.state["sources"] = {"a": [None, "a", None], "b": [None, "b", None]}
+    watch.save()
+    # Rolling upgrade on node b (adding base_url) preserves plans & manual_off while clearing outbox
+    watch.TARGETS["b"] = sources.Target("b", HubNode("b", "http://127.0.0.1:18090"), "b")
+    watch.state.update(manual_off={}, plans=[], outbox=[])
+    restore_state()
+    assert watch.state["outbox"] == []
+    assert "a" in watch.state["manual_off"]
+    assert len(watch.state["plans"]) == 1
+    # Corrupt state file does not crash startup
+    watch.STATE.write_text("{corrupt-json", encoding="utf-8")
+    restore_state()
+    assert list(watch.DATA.glob("state-corrupt-*.json"))
+
+
+def test_collector_emits_host_extras_and_queue_when_linux(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+    from monitor.collector import GPUCollector
+    from monitor.config import MonitorConfig, TrainingProbeConfig
+
+    class Stub(GPUCollector):
+        def _run(self, args, timeout_seconds):
+            if "--query-gpu=" in args[0]:
+                return "0, GPU-0, 80, 1000, 200, 60, 24000, 450, 50\n"
+            return "GPU-0, 123\n"
+        def query_gpu_inventory(self, timeout_seconds, force_refresh=False):
+            return [{"index": 0, "name": "GPU"}]
+        def query_process_usage(self, timeout_seconds):
+            return {"ok": True, "processes": []}
+        def query_system_memory(self):
+            return {"ok": True, "used_percent": 40.0}
+
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "self").mkdir(parents=True)
+    fake_probe = SimpleNamespace(
+        collect_tasks=lambda apps, selected_only=False: ([{"name": "driver.py · l0000_s42", "pids": ["123"], "queue_tag": "l0000_s42"}], ""),
+        collect_queue=lambda: {"jobs": [{"tag": "l0000_s42", "done": False, "updates": 100000, "validations": 160}], "launcher": True},
+        disk_details=lambda: [{"mount": "/", "kind": "NVMe", "pct": 30.0, "used_gb": 100.0, "avail_gb": 200.0, "total_gb": 300.0}],
+        fan_services=lambda: [{"unit": "pro4000-fans.service", "state": "active", "expected": True}],
+    )
+    monkeypatch.setitem(sys.modules, "monitor.task_probe", fake_probe)
+    collector = Stub(proc_root=fake_proc)
+    sample = collector.collect_sample(MonitorConfig(training=TrainingProbeConfig(collect_tasks=True)))
+    assert sample["disks"][0]["mount"] == "/"
+    assert sample["fan_services"][0]["unit"] == "pro4000-fans.service"
+    assert sample["queue"]["jobs"][0]["tag"] == "l0000_s42"
+    normalized = sources.normalize({"sample": sample, "protocol_version": 1}, time.time())
+    assert normalized["disks"][0]["mount"] == "/"
+    assert normalized["fan_services"][0]["expected"] is True
+    assert normalized["queue"]["launcher"] is True
+    assert normalized["tasks"][0]["queue_tag"] == "l0000_s42"
+

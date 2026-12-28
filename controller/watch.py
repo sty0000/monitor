@@ -17,9 +17,15 @@ STATE = DATA/'state.json'
 lock=threading.RLock()
 wake=threading.Event()
 stop=threading.Event()
+force_hosts: set[str] = set()
 state=dict(nodes={},events=[],pending=[],updated=0,delivery='',delivery_log=[],manual_off={},error='',plans=[],outbox=[],reportStatus='')
 OUTAGE_REMIND_SECONDS=3600
 phone_status = dict(message='本机只读预览，未自动发布', link='')
+
+
+def phone_report(message, link=''):
+    with lock:
+        phone_status.update(message=message, link=link)
 
 
 def enabled():
@@ -251,6 +257,7 @@ def update(h,v):
             event(h+' 已重新上线（自动解除人工关机）')
         if v.get('source') == 'SSH 回退':
             v['agent_notifies'] = prev.get('agent_notifies', False)
+            v['agent_low_usage'] = prev.get('agent_low_usage', True)
         if prev.get('boot') and v.get('boot') and prev['boot']!=v['boot']: event(h+' 检测到重启')
         if not v['gpus']: flags['smi']='GPU 数据缺失'
         temps={'hot'+g[0]:g[2] for g in v['gpus']}
@@ -429,8 +436,11 @@ class Sampler:
         self.is_manual_off=is_manual_off or (lambda h: False)
         self.run_timeout=run_timeout
 
-    def tick(self,now,refresh=False):
+    def tick(self,now,refresh=False,urgent=()):
         results={}
+        for h in urgent:
+            if h in self.due:
+                self.due[h]=min(now,self.due[h])
         for h,(started,f) in list(self.running.items()):
             timeout=15 if self.is_manual_off(h) else self.run_timeout
             if not f.done() and now-started<timeout: continue
@@ -466,7 +476,10 @@ def collect_loop(cancel, heartbeat):
     while not stop.is_set() and not cancel.is_set():
         now=time.monotonic()
         fresh={}
-        results=sampler.tick(now,wake.is_set())
+        with lock:
+            urgent=tuple(force_hosts)
+            force_hosts.clear()
+        results=sampler.tick(now,wake.is_set(),urgent=urgent)
         wake.clear()
         with lock:
             if cancel.is_set(): return
@@ -652,7 +665,7 @@ class Web(BaseHTTPRequestHandler):
                     atomic(KEY,secret)
                     state.update(delivery='测试成功',pending=[],outbox=[],reportStatus='')
                     for h,v in state['nodes'].items():
-                        for k,a in v['alerts'].items():
+                        for k,a in v.get('alerts',{}).items():
                             event(h+' 当前告警 '+a, deliver=controller_owns(v,k))
                     save()
                 wake.set()
@@ -675,19 +688,24 @@ class Web(BaseHTTPRequestHandler):
                     node=state['nodes'].get(host)
                     if off:
                         manual_map[host]=dict(at=int(time.time()),reason=reason or '人工关机')
-                        if node:
-                            node['manual_off']=True
-                            node.get('alerts',{}).pop('offline',None)
-                            node.get('counts',{}).pop('offline',None)
-                            node['outage_since']=None
-                            node['outage_reminded_at']=None
-                            if node.get('error') or not node.get('seen'):
-                                node['error']='人工关机'
+                        if node is None:
+                            node=dict(alerts={},counts={},history=[],tasks=[],gpus=[],task_stats={})
+                            state['nodes'][host]=node
+                        node['manual_off']=True
+                        node.get('alerts',{}).pop('offline',None)
+                        node.get('counts',{}).pop('offline',None)
+                        node['outage_since']=None
+                        node['outage_reminded_at']=None
+                        if node.get('error') or not node.get('seen'):
+                            node['error']='人工关机'
                         line=time.strftime('%m-%d %H:%M ')+host+' 已标记人工关机'+(f'（{reason}）' if reason else '')
                     else:
                         manual_map.pop(host,None)
                         if node:
                             node['manual_off']=False
+                            if node.get('error')=='人工关机':
+                                node.pop('error',None)
+                        force_hosts.add(host)
                         line=time.strftime('%m-%d %H:%M ')+host+' 已取消人工关机标记'
                     state['events']=[line]+state['events'][:149]
                     save()

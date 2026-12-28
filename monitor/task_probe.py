@@ -629,6 +629,35 @@ def collect_tasks(apps: dict[str, str], *, selected_only: bool = False) -> tuple
     return tasks, evaluation
 
 
+def collect_queue() -> dict | None:
+    """Detect active queue launcher/follower processes and read formal queue metadata."""
+    if not Path('/proc/self').exists():
+        return None
+    queue_root = Path.home() / 'nafnet_zero15_20261225'
+    if not (queue_root / 'queue.json').is_file():
+        return None
+    launcher = False
+    follower = False
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            args = read(proc / 'cmdline').strip('\0').split('\0')
+            if not args or not Path(args[0]).name.startswith('python'):
+                continue
+            scripts = [Path(x).name for x in args if x.endswith('.py')]
+            if not scripts:
+                continue
+            script = scripts[-1]
+            if (script == 'follow_0425.py' and (proc / 'cwd').readlink() == queue_root):
+                follower = True
+            if (script in ('run_single.py', 'run_queue.py', 'run_now.py', 'run_queue_recovery.py', 'recover_ecc3.py')
+                    and ('train' in args or script == 'recover_ecc3.py')
+                    and (proc / 'cwd').readlink() == queue_root):
+                launcher = True
+        except Exception:
+            continue
+    return zero15_queue(queue_root, socket.gethostname(), launcher, follower)
+
+
 def collect():
     start=cpu()
     gpus=[]
