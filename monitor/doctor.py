@@ -216,9 +216,23 @@ def check_history_file(config: Any) -> list[DoctorCheck]:
     return checks
 
 
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def check_systemd_service_file(service_file: Path, env_path: Path) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
-    if not service_file.exists():
+    if not _safe_exists(service_file):
         return [_check("systemd_service_file", "warn", f"{service_file} not found", "如果使用 systemd，请确认 service 已安装")]
     values = _parse_service_file(service_file)
     checks.append(_check("systemd_service_file", "ok", str(service_file)))
@@ -226,11 +240,11 @@ def check_systemd_service_file(service_file: Path, env_path: Path) -> list[Docto
     working_directory = _first_service_value(values, "WorkingDirectory")
     if working_directory:
         wd = Path(working_directory)
-        if wd.exists() and wd.is_dir():
+        if _safe_exists(wd) and _safe_is_dir(wd):
             package_dir = wd / "monitor"
-            checks.append(_check("service_working_directory", "ok" if package_dir.exists() else "warn", working_directory, "WorkingDirectory 下应包含 monitor package" if not package_dir.exists() else ""))
+            checks.append(_check("service_working_directory", "ok" if _safe_exists(package_dir) else "warn", working_directory, "WorkingDirectory 下应包含 monitor package" if not _safe_exists(package_dir) else ""))
         else:
-            checks.append(_check("service_working_directory", "warn", f"{working_directory} not found", "检查 WorkingDirectory 是否为项目目录"))
+            checks.append(_check("service_working_directory", "warn", f"{working_directory} not found or inaccessible", "检查 WorkingDirectory 是否为项目目录及访问权限"))
     else:
         checks.append(_check("service_working_directory", "warn", "WorkingDirectory not set", "建议设置为 monitor 项目根目录"))
 
@@ -242,15 +256,15 @@ def check_systemd_service_file(service_file: Path, env_path: Path) -> list[Docto
         contains_module = "-m monitor.dashboard" in execstart
         checks.append(_check("service_execstart", "ok" if contains_module else "warn", execstart, "ExecStart 应包含 -m monitor.dashboard" if not contains_module else ""))
         if python_path:
-            python_exists = Path(python_path).exists()
+            python_exists = _safe_exists(Path(python_path))
             checks.append(_check("service_execstart_python", "ok" if python_exists else "warn", python_path, "检查 Conda/venv Python 路径；可用当前 sys.executable 重新生成 service" if not python_exists else ""))
         if config_from_exec:
-            config_exists = Path(config_from_exec).exists()
+            config_exists = _safe_exists(Path(config_from_exec))
             checks.append(_check("service_execstart_config", "ok" if config_exists else "warn", config_from_exec, "检查 --config 指向的 config.yaml 是否存在" if not config_exists else ""))
 
     service_env_files = values.get("EnvironmentFile") or []
     effective_env = Path(service_env_files[-1].lstrip("-") if service_env_files else str(env_path))
-    if effective_env.exists():
+    if _safe_exists(effective_env):
         env_values = _read_env_file(effective_env)
         token_present = bool(env_values.get("GPU_MONITOR_DASHBOARD_AUTH_TOKEN"))
         checks.append(_check("service_environment_file", "ok" if token_present else "warn", str(effective_env), "设置 GPU_MONITOR_DASHBOARD_AUTH_TOKEN" if not token_present else ""))

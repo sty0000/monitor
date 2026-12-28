@@ -92,6 +92,28 @@ def test_check_systemd_service_file_detects_common_exec_risks(tmp_path: Path) ->
     assert by_name["protect_home"].status == "warn"
 
 
+def test_check_systemd_service_file_handles_permission_error(tmp_path: Path, monkeypatch) -> None:
+    service = tmp_path / "gpu-monitor-dashboard.service"
+    env_file = tmp_path / "gpu-monitor.env"
+    service.write_text(
+        "[Service]\nWorkingDirectory=/home/ubuntu/monitor\nExecStart=/home/ubuntu/py -m monitor.dashboard --config /home/ubuntu/config.yaml\n",
+        encoding="utf-8",
+    )
+    real_exists = Path.exists
+
+    def guarded_exists(self: Path) -> bool:
+        if str(self).replace("\\", "/").startswith("/home/ubuntu"):
+            raise PermissionError("Permission denied")
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", guarded_exists)
+    checks = check_systemd_service_file(service, env_file)
+    by_name = {check.name: check for check in checks}
+    assert by_name["service_working_directory"].status == "warn"
+    assert by_name["service_execstart_python"].status == "warn"
+    assert by_name["service_execstart_config"].status == "warn"
+
+
 def test_run_doctor_accepts_service_file_override(tmp_path: Path) -> None:
     import sys
 
