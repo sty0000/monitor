@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-import os
+import math
 import platform as platform_module
+import re
 import shutil
+import socket
 import subprocess
 import time
 from dataclasses import asdict, dataclass, replace
@@ -11,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from .config import MonitorConfig, PlatformConfig
+from .training_probe import TrainingProbeRequest, TrainingStatus
+from .training_probes import FilesystemTrainingProbe, ProcessTrainingProbe
 
 
 class CollectorError(RuntimeError):
@@ -31,6 +35,8 @@ class GPUStat:
     name: str = ""
     memory_total_mb: float | None = None
     dcgm: dict[str, Any] | None = None
+    power_limit_w: float | None = None
+    fan_speed_percent: float | None = None
 
 
 def _is_error_text(raw: str) -> bool:
@@ -43,7 +49,8 @@ def _to_float(raw: str) -> float | None:
     if not text:
         return None
     try:
-        return float(text)
+        value = float(text)
+        return value if math.isfinite(value) else None
     except ValueError:
         return None
 
@@ -61,7 +68,7 @@ def _to_int(raw: str) -> int | None:
         return None
     try:
         return int(float(text))
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -74,6 +81,7 @@ class GPUCollector:
         meminfo_path: str | Path = "/proc/meminfo",
         os_release_path: str | Path = "/etc/os-release",
         dgx_dashboard_path: str | Path = "/opt/nvidia/dgx-dashboard-service",
+        proc_root: str | Path = "/proc",
     ) -> None:
         self.executable = executable
         self.process_executable = process_executable
@@ -81,6 +89,9 @@ class GPUCollector:
         self.meminfo_path = Path(meminfo_path)
         self.os_release_path = Path(os_release_path)
         self.dgx_dashboard_path = Path(dgx_dashboard_path)
+        self.proc_root = Path(proc_root)
+        self._cpu_ticks: tuple[int, int] | None = None
+        self._extended_smi = True
         self.inventory_cache_ttl_seconds = 300
         self.driver_cache_ttl_seconds = 3600
         self._inventory_cache: tuple[float, list[dict[str, Any]]] | None = None
@@ -226,10 +237,11 @@ class GPUCollector:
         inventory_text = " ".join(item.get("raw", "") for item in inventory).lower()
         os_text = os_release.lower()
         dashboard_exists = self.dgx_dashboard_path.exists()
-        looks_like_dgx_spark = any(
-            token in f"{inventory_text} {os_text}"
-            for token in ["dgx spark", "gb10", "grace blackwell", "blackwell"]
-        ) or dashboard_exists
+        # Discrete RTX PRO Blackwell cards also contain "Blackwell" in -L.
+        # Do not label their host memory as a shared GPU memory pool.
+        looks_like_dgx_spark = dashboard_exists or bool(
+            re.search(r"\b(?:dgx spark|gb10)\b", f"{inventory_text} {os_text}")
+        )
         detected_profile = "dgx_spark" if looks_like_dgx_spark else "generic_nvidia"
         profile = detected_profile if platform_config.profile == "auto" else platform_config.profile
         nvml_available = False
@@ -318,6 +330,14 @@ class GPUCollector:
                 except Exception:  # noqa: BLE001
                     power_draw_w = None
                 try:
+                    power_limit_w = pynvml.nvmlDeviceGetPowerManagementLimit(handle) / 1000.0
+                except Exception:  # Passive GPUs and integrated devices may not expose power limits.
+                    power_limit_w = None
+                try:
+                    fan_speed_percent = float(pynvml.nvmlDeviceGetFanSpeed(handle))
+                except Exception:
+                    fan_speed_percent = None
+                try:
                     temperature_c = pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
                 except Exception:  # noqa: BLE001
                     temperature_c = None
@@ -328,6 +348,8 @@ class GPUCollector:
                         utilization_gpu=float(utilization.gpu),
                         memory_used_mb=round(float(memory.used) / 1024 / 1024, 1),
                         power_draw_w=power_draw_w,
+                        power_limit_w=power_limit_w,
+                        fan_speed_percent=fan_speed_percent,
                         temperature_c=float(temperature_c) if temperature_c is not None else None,
                         name=str(name),
                         memory_total_mb=round(float(memory.total) / 1024 / 1024, 1),
@@ -373,14 +395,50 @@ class GPUCollector:
             "used_percent": round((used_kb / total_kb) * 100, 1),
         }
 
+    def query_host_stats(self) -> dict[str, Any]:
+        """Match the SSH probe's units, without a sleep or extra subprocess."""
+        uptime = self._read_text_file(self.proc_root / "uptime").split()
+        boot = self._read_text_file(self.proc_root / "sys/kernel/random/boot_id").strip()
+        cpu = None
+        row = self._read_text_file(self.proc_root / "stat").partition("\n")[0].split()
+        if len(row) >= 6 and row[0] == "cpu" and all(v.isdecimal() for v in row[1:9]):
+            ticks = [int(v) for v in row[1:9]]
+            # Guest time is already included in user/nice. Idle includes iowait.
+            total, idle = sum(ticks), ticks[3] + ticks[4]
+            if self._cpu_ticks is not None:
+                delta, idle_delta = total - self._cpu_ticks[0], idle - self._cpu_ticks[1]
+                if delta > 0 and 0 <= idle_delta <= delta:
+                    cpu = round(100 * (1 - idle_delta / delta), 1)
+            self._cpu_ticks = total, idle
+        free = disk = None
+        try:
+            usage = shutil.disk_usage(Path.home())
+            free = round(usage.free / 2**30, 1)
+            if usage.total:
+                disk = round(100 * usage.used / usage.total, 1)
+        except (OSError, RuntimeError):
+            pass
+        return {
+            "host": socket.gethostname(),
+            "boot": boot or None,
+            "uptime": _to_int(uptime[0]) if uptime else None,
+            "cpu": cpu,
+            "free": free,
+            "disk": disk,
+        }
+
     def query_gpu_stats(self, timeout_seconds: int) -> list[GPUStat]:
-        output = self._run(
-            [
-                "--query-gpu=index,uuid,utilization.gpu,memory.used,power.draw,temperature.gpu",
-                "--format=csv,noheader,nounits",
-            ],
-            timeout_seconds,
-        )
+        base = "--query-gpu=index,uuid,utilization.gpu,memory.used,power.draw,temperature.gpu"
+        extended = base + ",memory.total,power.limit,fan.speed"
+        fmt = "--format=csv,noheader,nounits"
+        try:
+            output = self._run([extended if self._extended_smi else base, fmt], timeout_seconds)
+        except CollectorError as exc:
+            if not self._extended_smi or exc.error_type != "command_failed":
+                raise
+            # Old drivers may reject a query containing unsupported columns.
+            output = self._run([base, fmt], timeout_seconds)
+            self._extended_smi = False
         rows = [line.strip() for line in output.splitlines() if line.strip()]
         stats: list[GPUStat] = []
         for row in rows:
@@ -400,6 +458,9 @@ class GPUCollector:
                     memory_used_mb=_to_float(parts[3]),
                     power_draw_w=_to_float(parts[4]),
                     temperature_c=_to_float(parts[5]),
+                    memory_total_mb=_to_float(parts[6]) if len(parts) > 6 else None,
+                    power_limit_w=_to_float(parts[7]) if len(parts) > 7 else None,
+                    fan_speed_percent=_to_float(parts[8]) if len(parts) > 8 else None,
                     device_error="; ".join(error_fields) if error_fields else None,
                 )
             )
@@ -541,6 +602,7 @@ class GPUCollector:
                 platform_summary["gpu_inventory"] = self.query_gpu_inventory(monitor.command_timeout_seconds, force_refresh=True)
             except Exception as exc:  # noqa: BLE001
                 collector_errors["inventory"] = str(exc)
+        names = {item.get("index"): item.get("name", "") for item in platform_summary.get("gpu_inventory", [])}
         uuid_to_index = {gpu.uuid: gpu.index for gpu in all_stats}
         try:
             compute_map = self.query_compute_apps(uuid_to_index, monitor.command_timeout_seconds)
@@ -549,6 +611,7 @@ class GPUCollector:
             compute_map = {}
         selected = set(monitor.gpu_ids)
         stats = [gpu for gpu in all_stats if gpu.index in selected] if selected else all_stats
+        pids = sorted({pid for gpu in stats for pid in compute_map.get(gpu.index, [])})
         process_usage = self.query_process_usage(monitor.command_timeout_seconds)
         gpu_process_details = self.query_gpu_process_details(compute_map, process_usage)
         if not process_usage.get("ok", False):
@@ -556,13 +619,47 @@ class GPUCollector:
         system_memory = self.query_system_memory()
         if not system_memory.get("ok", False):
             collector_errors["system_memory"] = str(system_memory.get("error", "system memory unavailable"))
+        training_config = getattr(monitor, "training", None)
+        if training_config and training_config.mode == "filesystem":
+            training = FilesystemTrainingProbe().inspect(TrainingProbeRequest(
+                heartbeat_path=training_config.heartbeat_path or None,
+                checkpoint_path=training_config.checkpoint_path or None,
+                completion_path=training_config.completion_path or None,
+                stalled_after_seconds=training_config.stalled_after_seconds or None,
+            ))
+        elif "compute_apps" in collector_errors or not stats:
+            training = TrainingStatus(status="UNKNOWN", active=False, source="process")
+        else:
+            training = ProcessTrainingProbe().inspect(TrainingProbeRequest(process_ids=tuple(pids)))
+        task_info: dict[str, Any] = {}
+        if training_config and training_config.collect_tasks:
+            try:
+                from .task_probe import collect_tasks
+
+                apps = {str(pid): "GPU" for pid in pids}
+                tasks, evaluation = collect_tasks(apps, selected_only=True) if selected else collect_tasks(apps)
+                task_info = {"tasks": tasks, "evaluation": evaluation}
+            except Exception as exc:  # Keep GPU collection available when a task disappears.
+                collector_errors["tasks"] = str(exc)
         return {
+            **task_info,
+            **self.query_host_stats(),
+            "ram": system_memory.get("used_percent"),
+            "training": {
+                "status": training.status,
+                "active": training.active,
+                "source": training.source,
+                "last_progress_at": training.last_progress_at,
+                "heartbeat_age_seconds": training.heartbeat_age_seconds,
+                "details": dict(training.details),
+            },
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "gpu_count": len(stats),
             "gpu_ids": [gpu.index for gpu in stats],
             "gpus": [
                 {
                     **asdict(gpu),
+                    "name": gpu.name or names.get(gpu.index, ""),
                     "compute_pids": compute_map.get(gpu.index, []),
                     "gpu_processes": gpu_process_details.get(gpu.index, []),
                 }

@@ -1,7 +1,9 @@
 from pathlib import Path
 
+import pytest
 import yaml
 
+from monitor.config import load_config
 from monitor.config_migrate import apply_migration, build_merged_config, build_merged_env, build_migration_plan, render_migration_preview, write_merged_config, write_merged_env, write_migration_output
 
 
@@ -275,3 +277,55 @@ def test_config_migrate_cli_dry_run_does_not_write(tmp_path: Path, capsys) -> No
     assert not output_path.exists()
     assert "real-token" not in captured
     assert "***REDACTED***" in captured
+
+
+def test_legacy_node_config_migrates_without_enabling_new_channels(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    example = Path(__file__).resolve().parents[1] / "config.example.yaml"
+    config.write_text(
+        "monitor:\n  instance_name: older-node\n  gpu_ids: [1, 4]\n"
+        "dashboard:\n  port: 9095\n  auth:\n    token: simulated-credential\n"
+        "notify:\n  control:\n    enabled: false\n  smtp:\n    enabled: true\n"
+        "legacy:\n  custom: retained\n", encoding="utf-8",
+    )
+    before = config.read_bytes()
+    plan = build_migration_plan(example, config)
+    assert "simulated-credential" not in render_migration_preview(plan)
+    assert not plan.merged_config["notify"]["wecom"]["enabled"]
+    assert plan.merged_config["notify"]["smtp"]["enabled"]
+    assert not plan.merged_config["notify"]["control"]["enabled"]
+    assert plan.merged_config["dashboard"]["auth"]["token"] == "simulated-credential"
+    assert plan.merged_config["legacy"] == {"custom": "retained"}
+    first = apply_migration(plan, config)
+    assert first.read_bytes() == before
+    loaded = load_config(config)
+    assert loaded.monitor.instance_name == "older-node"
+    assert loaded.monitor.gpu_ids == [1, 4]
+    assert loaded.training.mode == "process"
+    second_plan = build_migration_plan(example, config)
+    assert not second_plan.added_paths
+    assert not second_plan.diff
+    second = apply_migration(second_plan, config)
+    assert second != first
+    assert first.read_bytes() == before
+    assert second.read_bytes() == config.read_bytes()
+
+
+def test_stale_preview_does_not_overwrite_new_config(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text("monitor: {}", encoding="utf-8")
+    plan = build_migration_plan(config, config)
+    config.write_text("monitor: {instance_name: edited}", encoding="utf-8")
+    with pytest.raises(ValueError, match="changed after preview"):
+        apply_migration(plan, config)
+    assert "edited" in config.read_text(encoding="utf-8")
+
+
+def test_generated_env_retains_local_overrides(tmp_path: Path) -> None:
+    old = tmp_path / "old.env"
+    template = tmp_path / "template.env"
+    output = tmp_path / "new.env"
+    template.write_text("EXISTING=default\nNEW=1\n", encoding="utf-8")
+    old.write_text("EXISTING=kept\nLOCAL_ONLY=value\n", encoding="utf-8")
+    write_merged_env(template, old, output)
+    assert output.read_text(encoding="utf-8") == "EXISTING=kept\nNEW=1\nLOCAL_ONLY=value\n"

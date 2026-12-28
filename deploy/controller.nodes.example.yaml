@@ -1,0 +1,11 @@
+# Copy to controller.nodes.yaml, then replace the example names and local tunnel ports.
+nodes:
+  - name: training-1
+    base_url: http://127.0.0.1:18090
+    token_env: MONITOR_TRAINING_1_TOKEN
+  - name: legacy-1
+    base_url: http://127.0.0.1:18091
+    token_env: MONITOR_LEGACY_1_TOKEN
+    ssh_alias: legacy-1
+  - name: probe-only
+    ssh_alias: probe-only

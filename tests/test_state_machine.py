@@ -9,11 +9,64 @@ from monitor.state_machine import (
     should_send_by_global_interval,
     should_send_with_cooldown,
     build_alert_message,
+    build_recovered_message,
 )
 
 
 def _config() -> AppConfig:
     return AppConfig(dashboard=DashboardConfig(auth=DashboardAuthConfig(enabled=False, token="")))
+
+
+def test_training_alert_message_includes_training_summary() -> None:
+    title, body = build_alert_message(
+        "gpu-a",
+        "TRAINING_STALLED_ALERT",
+        {"timestamp": "t", "gpus": [], "training": {"status": "SUSPECTED_STALLED", "source": "filesystem"}},
+        "stalled",
+    )
+
+    assert "TRAINING_STALLED_ALERT" in title
+    assert "training_status: SUSPECTED_STALLED" in body
+    assert "training_source: filesystem" in body
+
+
+def test_training_state_transitions() -> None:
+    config = _config()
+    state = MonitorState(start_ts=0, armed=True)
+    failed = evaluate_state(config, state, {"gpus": [], "training": {"status": "FAILED"}}, now=1000)
+    stalled = evaluate_state(config, state, {"gpus": [], "training": {"status": "SUSPECTED_STALLED"}}, now=1000)
+    assert failed.alert_key == "TRAINING_FAILED_ALERT"
+    assert stalled.alert_key == "TRAINING_STALLED_ALERT"
+
+    completed = evaluate_state(config, state, {"gpus": [], "training": {"status": "COMPLETED"}}, now=1000)
+    assert completed.state_name == "TRAINING_COMPLETED"
+    assert not state.armed
+    _, message = build_recovered_message("host", stalled.alert_key, {
+        "timestamp": "now", "training": {"status": "COMPLETED", "source": "filesystem"},
+    })
+    assert "training_status: COMPLETED" in message
+    assert "active and healthy" not in message
+
+
+def test_hardware_faults_take_precedence_over_training_status() -> None:
+    config = _config()
+    state = MonitorState(start_ts=0)
+    gpu = {"index": 0, "temperature_c": 99, "compute_pids": []}
+    sample = {"gpus": [gpu], "training": {"status": "COMPLETED"}}
+    assert evaluate_state(config, state, sample, now=1000).state_name == "TRAINING_COMPLETED"
+    assert evaluate_state(config, state, sample, now=1200).alert_key == "HIGH_TEMPERATURE_ALERT"
+    gpu["device_error"] = "GPU requires reset"
+    sample["training"]["status"] = "SUSPECTED_STALLED"
+    assert evaluate_state(config, state, sample, now=1300).alert_key == "GPU_ERROR_ALERT"
+
+
+def test_missing_compute_telemetry_never_implies_process_exit() -> None:
+    config = _config()
+    state = MonitorState(start_ts=0, armed=True, no_process_since=100)
+    sample = {"gpus": [{"index": 0, "compute_pids": []}], "collector_errors": {"compute_apps": "timeout"}}
+    result = evaluate_state(config, state, sample, now=1200)
+    assert result.alert_key is None
+    assert state.no_process_since is None
 
 
 def test_state_machine_warmup_and_waiting() -> None:

@@ -1,0 +1,59 @@
+from __future__ import annotations
+
+import json
+import math
+import urllib.error
+import urllib.request
+from typing import Any
+
+from .hub_nodes import HubNode
+
+MAX_NODE_RESPONSE_BYTES = 2 * 1024 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _finite_number(value: str) -> float:
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("non-finite JSON number")
+    return result
+
+
+def _request_json(node: HubNode, method: str, path: str, payload: dict[str, Any] | None = None) -> tuple[bool, Any]:
+    data = json.dumps(payload or {}).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(node.base_url + path, data=data, method=method)
+    request.add_header("Accept", "application/json")
+    if payload is not None:
+        request.add_header("Content-Type", "application/json")
+    if node.token:
+        request.add_unredirected_header("Authorization", f"Bearer {node.token}")
+    try:
+        opener = urllib.request.build_opener(_NoRedirect)
+        with opener.open(request, timeout=node.timeout_seconds) as response:
+            body = response.read(MAX_NODE_RESPONSE_BYTES + 1)
+        if len(body) > MAX_NODE_RESPONSE_BYTES:
+            return False, {"code": "INVALID_RESPONSE", "error": "node response too large"}
+        parsed = json.loads(body.decode("utf-8"), parse_float=_finite_number, parse_constant=_finite_number)
+        return True, parsed
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        code = "AUTH_FAILED" if exc.code in (401, 403) else "NODE_ERROR"
+        return False, {"code": code, "error": f"HTTP {exc.code}"}
+    except (ValueError, RecursionError):
+        return False, {"code": "INVALID_RESPONSE", "error": "invalid node response"}
+    except Exception as exc:  # do not include request, response or exception text in the summary
+        if isinstance(getattr(exc, "reason", exc), TimeoutError):
+            return False, {"code": "TIMEOUT", "error": "HTTP timeout"}
+        return False, {"code": "UNREACHABLE", "error": "node unavailable"}
+
+
+def fetch_json(node: HubNode, path: str) -> tuple[bool, Any]:
+    return _request_json(node, "GET", path)
+
+
+def post_json(node: HubNode, path: str, payload: dict[str, Any]) -> tuple[bool, Any]:
+    return _request_json(node, "POST", path, payload)

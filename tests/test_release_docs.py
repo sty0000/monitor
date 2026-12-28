@@ -1,7 +1,15 @@
 from pathlib import Path
 
 
-def test_compatibility_matrix_documents_install_boundary() -> None:
+def test_modernization_documents_are_present() -> None:
+    root = Path("docs")
+
+    assert (root / "implementation-plan.md").exists()
+    assert (root / "modernization-spec.md").exists()
+    assert (root / "technical" / "architecture.md").exists()
+    assert (root / "user" / "quickstart.md").exists()
+
+
     text = Path("docs/compatibility-matrix.md").read_text(encoding="utf-8")
 
     assert "Python" in text

@@ -1,0 +1,16 @@
+wecom:
+  corp_id: "wwxxxxxxxxxxxx"
+  token: "CHANGE_ME_CALLBACK_TOKEN"
+  encoding_aes_key: "CHANGE_ME_ENCODING_AES_KEY"
+
+hub:
+  url: "http://127.0.0.1:8099/api/hub/ingress/wecom"
+  token: "CHANGE_ME_HUB_TOKEN"
+  timeout_seconds: 3
+
+security:
+  # Empty allowlists deny every sender. Set allow_all_users: true only after
+  # explicitly accepting that every verified enterprise-app user may control Hub.
+  allowed_users: []
+  allow_all_users: false
+  max_body_bytes: 65536

@@ -1,4 +1,6 @@
 hub:
+  # Required for every Hub API, including the aggregate read APIs.
+  # Replace this example with a long random token; node tokens are separate.
   auth_token: monitor-hub-readonly-token
 
 nodes:
@@ -6,6 +8,9 @@ nodes:
     base_url: http://127.0.0.1:8093
     token: monitor-your-secret-token
     timeout_seconds: 3
+    # Optional aliases are accepted by restricted Hub command APIs.
+    # Keep aliases explicit; Hub will not probe arbitrary IPs.
+    aliases: ["127.0.0.1"]
   - name: dgx-spark
     base_url: http://127.0.0.1:8094
     token: monitor-your-secret-token

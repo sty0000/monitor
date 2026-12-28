@@ -9,6 +9,17 @@ monitor:
   command_timeout_seconds: 8
   gpu_ids: []
 
+# process tracks GPU compute PIDs. filesystem uses run-specific files.
+# Relative paths use the directory containing this config. Zero disables stalls.
+training:
+  mode: "process"
+  heartbeat_path: ""
+  checkpoint_path: ""
+  completion_path: ""
+  stalled_after_seconds: 0
+  # Opt in to read-only Linux /proc and training log parsing for the dashboard.
+  collect_tasks: false
+
 platform:
   profile: "auto"
   telemetry_order: ["dcgm", "nvidia_smi"]  # optional: ["nvml", "dcgm", "nvidia_smi"]
@@ -67,6 +78,12 @@ history:
 
 hub:
   auth_token: ""
+
+hub_mirror:
+  enabled: false
+  url: "http://127.0.0.1:8099/api/hub/events"
+  token: ""
+  timeout_seconds: 2
 
 notify:
   control:

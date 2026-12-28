@@ -1,6 +1,15 @@
 from pathlib import Path
 
+import pytest
+
 from monitor.config import ConfigError, load_config
+
+
+def test_load_config_reads_schema_version(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("schema_version: 2\ndashboard:\n  auth:\n    enabled: false\n", encoding="utf-8")
+
+    assert load_config(path).schema_version == 2
 
 
 def test_load_config_reads_new_schema(tmp_path: Path) -> None:
@@ -27,6 +36,59 @@ dashboard:
     assert config.threshold.high_temperature_minutes == 3
     assert config.alert.runtime_error.enabled is True
     assert config.alert.runtime_error.consecutive_failures == 3
+    assert config.training.mode == "process"
+    assert config.training.collect_tasks is False
+
+
+@pytest.mark.parametrize("value", [
+    "[]", "{mode: invalid}", "{mode: filesystem}", "{stalled_after_seconds: -1}",
+    "{stalled_after_seconds: .nan}", "{collect_tasks: 2}",
+])
+def test_invalid_training_config_rejected(tmp_path: Path, value: str) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(f"training: {value}\ndashboard: {{auth: {{enabled: false}}}}", encoding="utf-8")
+    with pytest.raises(ConfigError, match="training"):
+        load_config(path)
+
+
+def test_training_details_only_return_non_sensitive_configuration(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "training: {mode: filesystem, checkpoint_path: private, collect_tasks: true}\n"
+        "dashboard: {auth: {enabled: false}}",
+        encoding="utf-8",
+    )
+    cfg = load_config(path)
+    assert cfg.training.checkpoint_path == str(tmp_path / "private")
+    assert cfg.training is cfg.monitor.training
+    assert cfg.redacted_summary()["training"] == {
+        "mode": "filesystem", "stalled_after_seconds": 0, "collect_tasks": True,
+    }
+
+
+def test_load_config_reads_hub_mirror_config(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+dashboard:
+  auth:
+    enabled: false
+hub_mirror:
+  enabled: true
+  url: "http://127.0.0.1:8099/api/hub/events"
+  token: "hub-token"
+  timeout_seconds: 1.5
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(config_path)
+
+    assert config.hub_mirror.enabled is True
+    assert config.hub_mirror.url == "http://127.0.0.1:8099/api/hub/events"
+    assert config.hub_mirror.token == "hub-token"
+    assert config.hub_mirror.timeout_seconds == 1.5
+    assert config.redacted_summary()["hub_mirror"]["token"] == "hub-***en"
 
 
 def test_load_config_requires_token_when_auth_enabled(tmp_path: Path) -> None:
@@ -37,6 +99,20 @@ def test_load_config_requires_token_when_auth_enabled(tmp_path: Path) -> None:
         assert False, "expected ConfigError"
     except ConfigError:
         pass
+
+
+def test_load_config_rejects_invalid_dashboard_port(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        "dashboard:\n  port: 70000\n  auth:\n    enabled: false\n",
+        encoding="utf-8",
+    )
+
+    try:
+        load_config(config_path)
+        assert False, "expected ConfigError"
+    except ConfigError as exc:
+        assert "between 1 and 65535" in str(exc)
 
 
 def test_load_config_reads_temperature_thresholds(tmp_path: Path) -> None:

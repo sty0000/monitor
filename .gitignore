@@ -14,5 +14,17 @@ monitor/__pycache__/
 monitor/notifiers/__pycache__/
 tests/__pycache__/
 .pytest_cache/
+.local/
+.agent_tmp/
+.codex_tmp/
+.obsidian/
+controller.nodes.yaml
 
 docs/optimization-roadmap.md
+
+.monitor-backup/
+*.bak.*
+.config*.upgrade-*.tmp
+*.restore-*.tmp
+*.dpapi
+eta-*.jsonl

@@ -1,24 +1,28 @@
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import queue
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from prometheus_client import CollectorRegistry, Counter, Gauge, Info, generate_latest
-
 from . import __version__
+from .node_protocol import PROTOCOL_VERSION
 from .collector import CollectorError, GPUCollector
 from .config import AppConfig, load_config
+from .hub_mirror import build_hub_mirror_client
+from .metrics_sink import MetricsSink
+from .runtime_events import append_runtime_event, build_runtime_event, persist_runtime_event
+from .runtime_history import _history_metric_values, _parse_history_timestamp, aggregate_history_points
+from .runtime_metrics import RuntimeMetrics
 from .notification_service import NotificationError, build_notification_service
 from .notification_policy import apply_message_template, find_escalation, recovery_alert_key
-from .telemetry_schema import ADVANCED_TELEMETRY_FIELDS, normalize_advanced_telemetry
 from .state_machine import (
     EvaluationResult,
     MonitorState,
@@ -41,130 +45,6 @@ class RuntimeCommand:
     response: queue.Queue[Any]
 
 
-class RuntimeMetrics:
-    def __init__(self) -> None:
-        self.registry = CollectorRegistry()
-        self.up = Gauge("gpu_monitor_up", "Runtime liveness", registry=self.registry)
-        self.notify_enabled = Gauge("gpu_monitor_notify_enabled", "Notification master switch", registry=self.registry)
-        self.last_sample_ts = Gauge("gpu_monitor_last_sample_timestamp_seconds", "Last sample timestamp", registry=self.registry)
-        self.consecutive_failures = Gauge("gpu_monitor_consecutive_failures", "Consecutive collection failures", registry=self.registry)
-        self.state_code = Gauge("gpu_monitor_state_code", "Runtime state code", registry=self.registry)
-        self.state_info = Info("gpu_monitor_state", "Runtime state details", registry=self.registry)
-        self.version_info = Info("gpu_monitor_version", "Monitor version", registry=self.registry)
-        self.version_info.info({"version": __version__})
-        self.alert_total = Counter("gpu_monitor_alert_total", "Alerts emitted", ["alert_key"], registry=self.registry)
-        self.notify_total = Counter("gpu_monitor_notify_total", "Notification attempts", ["notifier", "outcome"], registry=self.registry)
-        self.collection_errors_total = Counter("gpu_monitor_collection_errors_total", "Collection errors", ["error_type"], registry=self.registry)
-        self.history_points = Gauge("gpu_monitor_history_points", "History points kept in memory", registry=self.registry)
-        self.history_events = Gauge("gpu_monitor_history_events", "Runtime events kept in memory", registry=self.registry)
-        self.acknowledged_alerts = Gauge("gpu_monitor_acknowledged_alerts", "Acknowledged active alerts", registry=self.registry)
-        self.silenced_alerts = Gauge("gpu_monitor_silenced_alerts", "Silenced alerts", ["mode"], registry=self.registry)
-        self.notifier_health = Gauge("gpu_monitor_notifier_health", "Notifier health status", ["notifier"], registry=self.registry)
-        self.gpu_utilization = Gauge("gpu_monitor_gpu_utilization_percent", "GPU utilization percent", ["gpu", "uuid"], registry=self.registry)
-        self.gpu_memory_used = Gauge("gpu_monitor_gpu_memory_used_mb", "GPU memory used in MiB", ["gpu", "uuid"], registry=self.registry)
-        self.gpu_memory_total = Gauge("gpu_monitor_gpu_memory_total_mb", "GPU memory total in MiB", ["gpu", "uuid"], registry=self.registry)
-        self.gpu_power_draw = Gauge("gpu_monitor_gpu_power_draw_watts", "GPU power draw in watts", ["gpu", "uuid"], registry=self.registry)
-        self.gpu_temperature = Gauge("gpu_monitor_gpu_temperature_celsius", "GPU temperature in Celsius", ["gpu", "uuid"], registry=self.registry)
-        self.gpu_device_error = Gauge("gpu_monitor_gpu_device_error", "GPU device error flag", ["gpu", "uuid"], registry=self.registry)
-        self.gpu_dcgm_metric = Gauge("gpu_monitor_gpu_dcgm_metric", "Best-effort DCGM extra metric", ["gpu", "uuid", "field"], registry=self.registry)
-        self.advanced_gpu_metrics = {
-            field.key: Gauge(field.metric_name, field.description, ["gpu", "uuid"], registry=self.registry)
-            for field in ADVANCED_TELEMETRY_FIELDS
-        }
-
-    def update_gpu_metrics(self, sample: dict[str, Any]) -> None:
-        for gpu in sample.get("gpus", []):
-            gpu_label = str(gpu.get("index"))
-            uuid = str(gpu.get("uuid") or "")
-            values = [
-                (self.gpu_utilization, gpu.get("utilization_gpu")),
-                (self.gpu_memory_used, gpu.get("memory_used_mb")),
-                (self.gpu_memory_total, gpu.get("memory_total_mb")),
-                (self.gpu_power_draw, gpu.get("power_draw_w")),
-                (self.gpu_temperature, gpu.get("temperature_c")),
-            ]
-            for gauge, value in values:
-                if value is not None:
-                    gauge.labels(gpu=gpu_label, uuid=uuid).set(float(value))
-            self.gpu_device_error.labels(gpu=gpu_label, uuid=uuid).set(1 if gpu.get("device_error") else 0)
-            dcgm_values = gpu.get("dcgm") or {}
-            for field_name, value in dcgm_values.items():
-                if isinstance(value, (int, float)):
-                    self.gpu_dcgm_metric.labels(gpu=gpu_label, uuid=uuid, field=str(field_name)).set(float(value))
-            for field_name, value in normalize_advanced_telemetry(dcgm_values).items():
-                self.advanced_gpu_metrics[field_name].labels(gpu=gpu_label, uuid=uuid).set(value)
-
-    def render(self) -> bytes:
-        return generate_latest(self.registry)
-
-
-def _parse_history_timestamp(value: str) -> float | None:
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
-
-
-def _history_metric_values(point: dict[str, Any], metric: str, gpu: int | None = None) -> list[float]:
-    values: list[float] = []
-    for item in point.get("gpus", []):
-        if gpu is not None and item.get("index") != gpu:
-            continue
-        value = item.get(metric)
-        if isinstance(value, (int, float)):
-            values.append(float(value))
-    return values
-
-
-def aggregate_history_points(
-    points: list[dict[str, Any]],
-    *,
-    metric: str,
-    bucket_seconds: int,
-    agg: str,
-    gpu: int | None = None,
-) -> list[dict[str, Any]]:
-    if bucket_seconds <= 0:
-        raise ValueError("bucket_seconds must be positive")
-    aggregation = agg.lower()
-    if aggregation not in {"avg", "min", "max", "count"}:
-        raise ValueError("agg must be one of avg, min, max, count")
-    buckets: dict[int, list[float]] = {}
-    for point in points:
-        timestamp = _parse_history_timestamp(str(point.get("timestamp") or ""))
-        if timestamp is None:
-            continue
-        values = _history_metric_values(point, metric, gpu=gpu)
-        if not values:
-            continue
-        bucket_start = int(timestamp // bucket_seconds) * bucket_seconds
-        buckets.setdefault(bucket_start, []).extend(values)
-    result: list[dict[str, Any]] = []
-    for bucket_start in sorted(buckets):
-        values = buckets[bucket_start]
-        if aggregation == "count":
-            value = float(len(values))
-        elif aggregation == "min":
-            value = min(values)
-        elif aggregation == "max":
-            value = max(values)
-        else:
-            value = sum(values) / len(values)
-        result.append(
-            {
-                "bucket_start": datetime.fromtimestamp(bucket_start, tz=timezone.utc).isoformat(),
-                "bucket_seconds": bucket_seconds,
-                "metric": metric,
-                "agg": aggregation,
-                "value": value,
-                "count": len(values),
-            }
-        )
-    return result
-
-
 class MonitorRuntimeService:
     def __init__(self, config_path: Path) -> None:
         self.config_path = config_path
@@ -172,16 +52,19 @@ class MonitorRuntimeService:
         self.started_at = time.time()
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
-        self.command_queue: queue.Queue[RuntimeCommand] = queue.Queue()
+        self.command_queue: queue.Queue[RuntimeCommand | None] = queue.Queue()
         self.worker: threading.Thread | None = None
         self.collector = GPUCollector()
         self.notification_service = build_notification_service(self.config)
+        self.hub_mirror = build_hub_mirror_client(self.config.hub_mirror, self.config.monitor.instance_name)
         self.metrics = RuntimeMetrics()
+        self.metrics_sink = MetricsSink(self.metrics)
         self.state = MonitorState(start_ts=time.time())
         self.latest_sample: dict[str, Any] = {"timestamp": None, "gpus": [], "gpu_count": 0, "gpu_ids": []}
         self.events: deque[dict[str, Any]] = deque(maxlen=200)
         self.history: deque[dict[str, Any]] = deque(maxlen=self.config.history.max_points_memory)
         self._history_path = self._resolve_path(self.config.history.path)
+        self._event_log_path = self._resolve_path(self.config.logging.event_log_path)
         self._last_history_persist_at = 0.0
         self.history_persist_error = ""
         self.event_persist_error = ""
@@ -197,10 +80,9 @@ class MonitorRuntimeService:
         self.silenced_alerts_until: dict[str, float] = {}
         self.silenced_alerts_permanent: set[str] = set()
         self.acknowledged_alerts: set[str] = set()
-        self._event_log_path = self._resolve_path(self.config.logging.event_log_path)
         self._load_history()
         self.metrics.up.set(0)
-        self.metrics.notify_enabled.set(1 if self.notify_enabled else 0)
+        self.metrics_sink.update({"notify_enabled": self.notify_enabled, "consecutive_failures": 0})
         self._append_event("system", "runtime initialized", {"config": self.config.redacted_summary()})
 
     def _resolve_path(self, value: str) -> Path:
@@ -219,32 +101,39 @@ class MonitorRuntimeService:
             "LOW_USAGE_ALERT": 5,
             "NO_PROCESS_ALERT": 6,
             "ERROR": 7,
+            "HIGH_TEMPERATURE_ALERT": 8,
+            "GPU_ERROR_ALERT": 9,
+            "TRAINING_STALLED_ALERT": 10,
+            "TRAINING_FAILED_ALERT": 11,
+            "TRAINING_COMPLETED": 12,
         }
         self.metrics.state_code.set(mapping.get(state_name, -1))
         self.metrics.state_info.info({"name": state_name})
 
     def _append_event(self, kind: str, message: str, extra: dict[str, Any] | None = None) -> None:
-        payload: dict[str, Any] = {
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "kind": kind,
-            "message": message,
-        }
-        if extra:
-            payload["extra"] = extra
-        with self.lock:
-            self.events.appendleft(payload)
+        payload = build_runtime_event(kind, message, extra)
+        append_runtime_event(self.events, self.lock, payload)
         self._persist_event(payload)
+        self._mirror_event(kind, payload)
 
+    def _mirror_event(self, kind: str, payload: dict[str, Any]) -> None:
+        try:
+            ok = self.hub_mirror.send_event(kind, payload)
+        except Exception:  # noqa: BLE001
+            ok = False
+        if not ok and self.config.hub_mirror.enabled:
+            LOGGER.debug("hub mirror event send failed", extra={"event_type": "hub_mirror_error", "kind": kind})
 
     def _load_history(self) -> None:
         if not self.config.history.enabled or not self._history_path.exists():
             return
         try:
-            lines = self._history_path.read_text(encoding="utf-8").splitlines()
+            with self._history_path.open(encoding="utf-8", errors="replace") as stream:
+                lines = deque(stream, maxlen=self.config.history.max_points_memory)
         except OSError:
             LOGGER.exception("Failed to load history", extra={"event_type": "history_load_error"})
             return
-        for line in lines[-self.config.history.max_points_memory:]:
+        for line in lines:
             if not line.strip():
                 continue
             try:
@@ -326,7 +215,7 @@ class MonitorRuntimeService:
         state_filter = state.strip().upper()
         with self.lock:
             points = list(self.history)
-            events = list(self.events)[-safe_limit:]
+            events = list(self.events)[:safe_limit]
         if since_ts is not None:
             points = [point for point in points if (_parse_history_timestamp(str(point.get("timestamp") or "")) or 0) >= since_ts]
         if state_filter:
@@ -349,6 +238,9 @@ class MonitorRuntimeService:
     def get_snapshot(self) -> dict[str, Any]:
         with self.lock:
             return {
+                "ok": True,
+                "protocol_version": PROTOCOL_VERSION,
+                "active_alert": self.state.active_alert,
                 "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "version": __version__,
                 "monitor_state": self.last_state_name,
@@ -374,15 +266,9 @@ class MonitorRuntimeService:
             }
 
     def _persist_event(self, payload: dict[str, Any]) -> None:
-        if not self.config.logging.event_log_path:
-            return
-        try:
-            self._event_log_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._event_log_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        except OSError as exc:
-            self.event_persist_error = str(exc)
-            LOGGER.exception("Failed to persist runtime event", extra={"event_type": "event_persist_error"})
+        error = persist_runtime_event(self._event_log_path, payload, bool(self.config.logging.event_log_path))
+        if error:
+            self.event_persist_error = error
 
     def start(self) -> None:
         if self.worker and self.worker.is_alive():
@@ -396,6 +282,7 @@ class MonitorRuntimeService:
     def stop(self) -> None:
         self.stop_event.set()
         if self.worker and self.worker.is_alive():
+            self.command_queue.put(None)  # Wake an idle worker without waiting for the sampling interval.
             self.worker.join(timeout=max(5, self.config.monitor.command_timeout_seconds + 2))
         self.metrics.up.set(0)
         self._append_event("system", "runtime stopped")
@@ -457,6 +344,7 @@ class MonitorRuntimeService:
             return {
                 "ok": runtime_thread_alive and not self.consecutive_failures,
                 "ready": runtime_thread_alive,
+                "protocol_version": PROTOCOL_VERSION,
                 "version": __version__,
                 "monitor_state": self.last_state_name,
                 "last_sample_timestamp": self.latest_sample.get("timestamp"),
@@ -487,8 +375,10 @@ class MonitorRuntimeService:
             return True
         if not authorization_header:
             return False
-        expected = f"Bearer {auth.token}"
-        return authorization_header.strip() == expected
+        scheme, separator, credential = authorization_header.strip().partition(" ")
+        if scheme != "Bearer" or not separator or not credential or " " in credential:
+            return False
+        return hmac.compare_digest(credential, auth.token)
 
     def _execute_command(self, command: RuntimeCommand) -> None:
         try:
@@ -526,13 +416,16 @@ class MonitorRuntimeService:
                 old_low_usage_notify_enabled = self.low_usage_notify_enabled
                 old_muted_gpu_error_ids = self.config.alert.gpu_error.muted_gpu_ids
                 object.__setattr__(new_config.alert.gpu_error, "muted_gpu_ids", old_muted_gpu_error_ids)
-                self.config = new_config
+                with self.lock:
+                    self.history = deque(self.history, maxlen=new_config.history.max_points_memory)
+                    self.config = new_config
                 self.notification_service = build_notification_service(new_config)
+                self.hub_mirror = build_hub_mirror_client(new_config.hub_mirror, new_config.monitor.instance_name)
                 self._event_log_path = self._resolve_path(self.config.logging.event_log_path)
                 self._history_path = self._resolve_path(self.config.history.path)
                 self.notify_enabled = old_enabled
                 self.low_usage_notify_enabled = old_low_usage_notify_enabled
-                self.metrics.notify_enabled.set(1 if self.notify_enabled else 0)
+                self.metrics_sink.update({"notify_enabled": self.notify_enabled, "consecutive_failures": 0})
                 LOGGER.info("config reloaded", extra={"event_type": "config_reloaded"})
                 self._append_event("control", "config reloaded", {"config": self.config.redacted_summary()})
                 command.response.put({"ok": True, "config_summary": self.config.redacted_summary()})
@@ -603,30 +496,35 @@ class MonitorRuntimeService:
             self._append_event("command_error", f"{command.action} failed: {exc}")
             command.response.put(exc)
 
+    def _suppressed(self, alert_key: str, now: float) -> bool:
+        silenced_until = self.silenced_alerts_until.get(alert_key)
+        if silenced_until and silenced_until > now:
+            self._append_event("notify_skip", "alert temporarily silenced", {"alert": alert_key})
+            self.state.active_alert = alert_key
+            return True
+        if silenced_until and silenced_until <= now:
+            self.silenced_alerts_until.pop(alert_key, None)
+        if alert_key in self.acknowledged_alerts:
+            self._append_event("notify_skip", "alert acknowledged", {"alert": alert_key})
+            self.state.active_alert = alert_key
+            return True
+        if not self.notify_enabled:
+            self._append_event("notify_skip", "notify disabled by master switch", {"alert": alert_key})
+            self.state.active_alert = alert_key
+            return True
+        if alert_key in self.silenced_alerts_permanent:
+            self._append_event("notify_skip", "alert permanently silenced", {"alert": alert_key})
+            self.state.active_alert = alert_key
+            return True
+        return False
+
     def _maybe_send_alert(self, evaluation: EvaluationResult, sample: dict[str, Any], now: float) -> None:
         cooldown_seconds = self.config.alert.cooldown_minutes * 60
         min_interval_seconds = self.config.alert.min_interval_minutes * 60
         if not evaluation.alert_key:
             return
         self.state.alert_first_seen_at.setdefault(evaluation.alert_key, now)
-        silenced_until = self.silenced_alerts_until.get(evaluation.alert_key)
-        if silenced_until and silenced_until > now:
-            self._append_event("notify_skip", "alert temporarily silenced", {"alert": evaluation.alert_key})
-            self.state.active_alert = evaluation.alert_key
-            return
-        if silenced_until and silenced_until <= now:
-            self.silenced_alerts_until.pop(evaluation.alert_key, None)
-        if evaluation.alert_key in self.acknowledged_alerts:
-            self._append_event("notify_skip", "alert acknowledged", {"alert": evaluation.alert_key})
-            self.state.active_alert = evaluation.alert_key
-            return
-        if not self.notify_enabled:
-            self._append_event("notify_skip", "notify disabled by master switch", {"alert": evaluation.alert_key})
-            self.state.active_alert = evaluation.alert_key
-            return
-        if evaluation.alert_key in self.silenced_alerts_permanent:
-            self._append_event("notify_skip", "alert permanently silenced", {"alert": evaluation.alert_key})
-            self.state.active_alert = evaluation.alert_key
+        if self._suppressed(evaluation.alert_key, now):
             return
         if evaluation.alert_key == "LOW_USAGE_ALERT" and not self.low_usage_notify_enabled:
             self._append_event("notify_skip", "low usage notify disabled", {"alert": evaluation.alert_key})
@@ -687,9 +585,7 @@ class MonitorRuntimeService:
         if self.consecutive_failures < runtime_error.consecutive_failures:
             return
         self.state.alert_first_seen_at.setdefault(alert_key, now)
-        if not self.notify_enabled:
-            self._append_event("notify_skip", "notify disabled by master switch", {"alert": alert_key})
-            self.state.active_alert = alert_key
+        if self._suppressed(alert_key, now):
             return
         cooldown_seconds = runtime_error.cooldown_minutes * 60
         min_interval_seconds = self.config.alert.min_interval_minutes * 60
@@ -741,22 +637,26 @@ class MonitorRuntimeService:
                 self.metrics.notify_total.labels(notifier="escalation", outcome="error").inc()
                 self._append_event("notify_error", str(notify_exc), {"alert": alert_key, "escalated": True})
         self.state.active_alert = alert_key
+
+    def _finish_alert(self, key: str) -> None:
+        self.acknowledged_alerts.discard(key)
+        self.state.alert_first_seen_at.pop(key, None)
+        self.state.active_alert = None
+
     def _maybe_send_recovery(self, sample: dict[str, Any], now: float) -> None:
         previous_alert = self.state.active_alert
-        if not previous_alert or not can_send_recovery(self.config, previous_alert):
-            self.state.active_alert = None
+        if not previous_alert:
             return
         recovery_key = recovery_alert_key(previous_alert)
         cooldown_seconds = self.config.alert.recovery.cooldown_minutes * 60
         min_interval_seconds = self.config.alert.min_interval_minutes * 60
-        if not self.notify_enabled:
-            self.state.active_alert = None
-            return
-        if not should_send_with_cooldown(self.state, recovery_key, cooldown_seconds, now):
-            self.state.active_alert = None
-            return
-        if not should_send_by_global_interval(self.state, min_interval_seconds, now):
-            self.state.active_alert = None
+        if (not can_send_recovery(self.config, previous_alert)
+                or not self.notify_enabled
+                or previous_alert in self.silenced_alerts_permanent
+                or self.silenced_alerts_until.get(previous_alert, 0) > now
+                or not should_send_with_cooldown(self.state, recovery_key, cooldown_seconds, now)
+                or not should_send_by_global_interval(self.state, min_interval_seconds, now)):
+            self._finish_alert(previous_alert)
             return
         subject, body = build_recovered_message(self.config.monitor.instance_name, previous_alert, sample)
         subject, body = apply_message_template(
@@ -777,11 +677,7 @@ class MonitorRuntimeService:
         mark_alert_sent(self.state, recovery_key, now)
         self.metrics.notify_total.labels(notifier=result.notifier, outcome="success").inc()
         self._append_event("notify_sent", subject, {"notifier": result.notifier, "recovered_from": previous_alert})
-        self.acknowledged_alerts.discard(previous_alert)
-        self.silenced_alerts_until.pop(previous_alert, None)
-        self.silenced_alerts_permanent.discard(previous_alert)
-        self.state.alert_first_seen_at.pop(previous_alert, None)
-        self.state.active_alert = None
+        self._finish_alert(previous_alert)
 
     def _run_cycle(self) -> None:
         now = time.time()
@@ -800,7 +696,7 @@ class MonitorRuntimeService:
         self.consecutive_failures = 0
         self.metrics.last_sample_ts.set(now)
         self.metrics.consecutive_failures.set(0)
-        self.metrics.notify_enabled.set(1 if self.notify_enabled else 0)
+        self.metrics_sink.update({"notify_enabled": self.notify_enabled, "consecutive_failures": 0})
         self.metrics.update_gpu_metrics(sample)
         self.metrics.history_points.set(len(self.history))
         self.metrics.history_events.set(len(self.events))
@@ -823,10 +719,18 @@ class MonitorRuntimeService:
 
         if evaluation.state_name != previous_state_name:
             self._append_event("state_transition", f"{previous_state_name} -> {evaluation.state_name}", {"from": previous_state_name, "to": evaluation.state_name, "reason": evaluation.reason})
+        previous = self.state.active_alert
         if evaluation.alert_key:
+            if previous and previous != evaluation.alert_key:
+                self._finish_alert(previous)
             self._maybe_send_alert(evaluation, sample, now)
-        elif self.state.active_alert is not None and evaluation.state_name == "ACTIVE":
-            self._maybe_send_recovery(sample, now)
+        elif previous:
+            if previous in {"TRAINING_FAILED_ALERT", "TRAINING_STALLED_ALERT"}:
+                recovered = (sample.get("training") or {}).get("status") in {"RUNNING", "COMPLETED"}
+            else:
+                recovered = previous == "RUNTIME_ERROR_ALERT" or evaluation.state_name in {"ACTIVE", "TRAINING_COMPLETED"}
+            if recovered:
+                self._maybe_send_recovery(sample, now)
 
     def _handle_cycle_error(self, exc: Exception) -> None:
         self.consecutive_failures += 1
@@ -841,7 +745,7 @@ class MonitorRuntimeService:
         else:
             self.last_error_type = exc.__class__.__name__.lower()
         self.metrics.collection_errors_total.labels(error_type=self.last_error_type).inc()
-        self.metrics.consecutive_failures.set(self.consecutive_failures)
+        self.metrics_sink.update({"consecutive_failures": self.consecutive_failures})
         self._set_state_metrics("ERROR")
         self._append_event("error", self.last_error, {"error_type": self.last_error_type, "consecutive_failures": self.consecutive_failures})
         self._maybe_send_runtime_error_alert(time.time())
@@ -856,7 +760,8 @@ class MonitorRuntimeService:
             timeout = max(0.0, next_sample_at - time.monotonic())
             try:
                 command = self.command_queue.get(timeout=timeout)
-                self._execute_command(command)
+                if command is not None:
+                    self._execute_command(command)
                 continue
             except queue.Empty:
                 pass

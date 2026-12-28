@@ -5,8 +5,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import AppConfig
+from .training_notifications import training_summary
 
-SEVERE_ALERTS = {"NO_PROCESS_ALERT", "RUNTIME_ERROR_ALERT", "GPU_ERROR_ALERT"}
+TRAINING_ALERTS = {"TRAINING_FAILED_ALERT", "TRAINING_STALLED_ALERT"}
+SEVERE_ALERTS = {"NO_PROCESS_ALERT", "RUNTIME_ERROR_ALERT", "GPU_ERROR_ALERT"} | TRAINING_ALERTS
 
 
 def _fmt_value(value: Any) -> Any:
@@ -172,6 +174,24 @@ def evaluate_state(config: AppConfig, state: MonitorState, sample: dict[str, Any
         )
         return EvaluationResult("HIGH_TEMPERATURE_ALERT", "HIGH_TEMPERATURE_ALERT", details)
 
+    training_status = (sample.get("training") or {}).get("status")
+    if training_status in {"COMPLETED", "FAILED", "SUSPECTED_STALLED"}:
+        state.low_usage_since = None
+        state.no_process_since = None
+        state.armed_since = None
+        if training_status == "COMPLETED":
+            state.armed = False
+            return EvaluationResult("TRAINING_COMPLETED", None, "training probe reported completion")
+        if training_status == "FAILED":
+            return EvaluationResult("TRAINING_FAILED_ALERT", "TRAINING_FAILED_ALERT", "training probe reported failure")
+        return EvaluationResult("TRAINING_STALLED_ALERT", "TRAINING_STALLED_ALERT", "training heartbeat or progress is stale")
+
+    if "compute_apps" in (sample.get("collector_errors") or {}) or (not gpus and training_status == "UNKNOWN"):
+        state.no_process_since = None
+        state.low_usage_since = None
+        state.armed_since = None
+        return EvaluationResult("WAITING_ACTIVE", None, "compute process information unavailable")
+
     if has_compute and not state.armed:
         if state.armed_since is None:
             state.armed_since = current
@@ -232,6 +252,8 @@ def _scenario_hint(alert_key: str, scenario_profile: str) -> str:
 def build_alert_message(instance_name: str, alert_key: str, sample: dict[str, Any], reason: str, scenario_profile: str = "custom", scenario_messages: dict[str, str] | None = None) -> tuple[str, str]:
     title = f"[GPU Monitor][{instance_name}] {alert_key}"
     lines = [f"monitor: {instance_name}", f"time(utc): {sample['timestamp']}", f"alert: {alert_key}", f"scenario_profile: {scenario_profile}", f"reason: {reason}"]
+    if alert_key in TRAINING_ALERTS:
+        lines.extend(training_summary(sample.get("training") or {}))
     messages = scenario_messages or {}
     if alert_key == "LOW_USAGE_ALERT" and messages.get("low_usage_hint"):
         hint = messages["low_usage_hint"]
@@ -252,11 +274,13 @@ def build_alert_message(instance_name: str, alert_key: str, sample: dict[str, An
 
 def build_recovered_message(instance_name: str, previous_alert: str, sample: dict[str, Any]) -> tuple[str, str]:
     title = f"[GPU Monitor][{instance_name}] RECOVERED"
+    training = sample.get("training") or {}
     lines = [
         f"monitor: {instance_name}",
         f"time(utc): {sample['timestamp']}",
         f"recovered_from: {previous_alert}",
-        "status: active and healthy",
+        "status: training completed" if training.get("status") == "COMPLETED" else "status: active and healthy",
+        *(training_summary(training) if previous_alert in TRAINING_ALERTS else []),
         "",
         "gpu snapshot:",
     ]

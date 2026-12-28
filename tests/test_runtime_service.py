@@ -75,7 +75,37 @@ def test_low_usage_notify_switch_skips_only_low_usage_alert(tmp_path: Path) -> N
 
 
 
-def test_runtime_history_records_compact_samples(tmp_path: Path) -> None:
+def test_runtime_mirrors_events_best_effort(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        """
+dashboard:
+  auth:
+    enabled: false
+hub_mirror:
+  enabled: true
+  url: "http://127.0.0.1:8099/api/hub/events"
+  token: "hub-token"
+""",
+        encoding="utf-8",
+    )
+    runtime = MonitorRuntimeService(config_path)
+    mirrored = []
+
+    class Mirror:
+        def send_event(self, event_type, payload):
+            mirrored.append((event_type, payload))
+            return False
+
+    runtime.hub_mirror = Mirror()
+
+    runtime._append_event("notify_sent", "subject", {"token": "secret-token"})
+
+    assert mirrored[-1][0] == "notify_sent"
+    assert mirrored[-1][1]["message"] == "subject"
+    assert runtime.events[0]["message"] == "subject"
+
+
     config_path = tmp_path / "config.yaml"
     _write_config(config_path)
     runtime = MonitorRuntimeService(config_path)
@@ -144,7 +174,17 @@ def test_temporary_silence_expires_without_permanent_ack(tmp_path: Path) -> None
 
 
 
-def test_runtime_history_persists_and_loads_jsonl(tmp_path: Path) -> None:
+def test_runtime_snapshot_exposes_training_status(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("dashboard:\n  auth:\n    enabled: false\n", encoding="utf-8")
+    runtime = MonitorRuntimeService(config_path)
+    runtime.latest_sample["training"] = {"status": "RUNNING", "active": True, "source": "process"}
+
+    snapshot = runtime.get_snapshot()
+
+    assert snapshot["sample"]["training"]["status"] == "RUNNING"
+
+
     config_path = tmp_path / "config.yaml"
     config_path.write_text(
         """

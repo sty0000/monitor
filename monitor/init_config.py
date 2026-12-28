@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import warnings
 import os
 import platform
 try:
@@ -484,6 +485,7 @@ def _apply_arg_overrides(defaults: InitOptions, args: argparse.Namespace) -> Ini
 
 
 def main() -> int:
+    warnings.warn("monitor.init_config is a compatibility entrypoint; use monitor.commands_cli install for new scripts", DeprecationWarning, stacklevel=2)
     args = parse_args()
     if args.print_conda_setup:
         print(render_conda_setup())

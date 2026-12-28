@@ -2,6 +2,12 @@
 
 轻量 GPU 状态面板 + 异常提醒工具，面向训练机和 LLM 推理节点。默认目标是“单机可视化、低成本常驻、关键异常提醒”；systemd、Prometheus/Grafana、Hub 和发布流程都属于可选生产集成。
 
+## 多机看板与本地验证
+
+在仓库根目录安装 `requirements.txt` 后，运行 `python -m controller --demo`，打开[桌面看板](http://127.0.0.1:18896/)或[手机布局](http://127.0.0.1:18896/mobile)。演示仅使用模拟节点，关闭终端或按 Ctrl+C 即可停止。
+
+[整合指南](docs/user/controller.md)涵盖 Monitor 新旧版本共存、按节点选择 API 或 SSH、训练日志、告警归属和本机回归。节点清单见[配置示例](deploy/controller.nodes.example.yaml)。原单机 Dashboard 和 Hub 入口仍可用。
+
 ## 导航
 
 - 先看：[项目定位](#项目定位)、[轻量模式 5 分钟上手](#轻量模式-5-分钟上手)、[功能特性](#功能特性)、[生产安全提醒](#生产安全提醒)
@@ -69,8 +75,8 @@ http://127.0.0.1:8090
 - 结构化日志、`/api/health`、`/metrics`、事件持久化
 - Dashboard Bearer Token 鉴权；默认仅监听 `127.0.0.1`
 - Dashboard 提供白名单配置编辑 UI/API，可 preview YAML diff、apply 前备份并在 reload 失败时回滚
-- 多实例 Hub：可聚合多台 monitor 的 `/api/health` 与 `/api/status`
-- Hub 是轻量只读聚合视图，不做远程执行或批量改配置；Dashboard 面向 Linux 机器上的本地或内网浏览器使用
+- 多实例 Hub：可聚合多台 monitor 的 `/api/health` 与 `/api/status`，并提供经鉴权的受限告警确认/静音控制
+- Hub 是状态只读聚合视图，加上 Bearer Token 保护的受限告警控制；不做 shell/systemd 远程执行或批量改配置
 
 ## 安装
 
@@ -432,6 +438,7 @@ profile_templates:
 - `alert.recovery.*`: 恢复通知策略
 - `dashboard.auth.*`: Bearer Token 鉴权
 - `logging.event_log_path`: 事件 JSONL 持久化路径
+- `hub_mirror.*`: 可选实例到 Hub 的事件副本上报；默认关闭，best-effort 发送到 Hub `/api/hub/events`，不影响本地 webhook 告警主链路
 
 ### DGX Spark 配置
 
@@ -476,10 +483,37 @@ nano hub.nodes.yaml
 python -m monitor.hub --nodes hub.nodes.yaml --host 127.0.0.1 --port 8099
 ```
 
-Hub 会轮询每个节点的 `/api/health` 和 `/api/status`，并提供：
+Hub 会轮询每个节点的 `/api/health` 和 `/api/status`，并提供状态只读聚合与受限告警控制：
 
-- `GET /`：汇总页面
+- `GET /`：汇总页面，支持按机器查看详情、按 `All` / `OK` / `Alerting` / `Error` 筛选，并展示节点 health、状态、GPU、告警、collector error、notifier health 和 platform summary
 - `GET /api/summary`：JSON 汇总
+- `GET /api/hub/summary`：JSON 汇总别名，便于反向代理或后续 Hub API 统一命名
+
+Hub 保持轻量聚合定位：状态采集只读取远端 `/api/health` 和 `/api/status`；受限控制仅能确认或静音目标节点告警状态。它不执行远程 shell/systemd 命令、不批量修改配置，也不向浏览器暴露节点 token。`hub.nodes.yaml` 应作为本地真实配置保存，不要提交到 Git。
+
+Hub 也提供受限控制 API，作为后续企业微信、WebSocket 或聊天入口的安全基础。控制目标只能来自 `hub.nodes.yaml` 中声明的节点名或显式 alias；不支持任意 IP 探测、任意 HTTP 代理、shell、systemd、配置编辑或批量操作。当前白名单动作包括：
+
+- `GET /api/hub/nodes/<name>/summary`：单节点只读简报
+- `POST /api/hub/nodes/<name>/ack`：确认当前告警
+- `POST /api/hub/nodes/<name>/silence`：静音当前告警，`mode` 仅支持 `1h` / `today` / `permanent` / `clear`
+- `POST /api/hub/command`：内部结构化命令入口，支持 `list`、`help`、`<target> status`、`<target> summary`、`<target> ack`、`<target> silence 1h`
+- `POST /api/hub/ingress/webhook`、`/api/hub/ingress/wecom`、`/api/hub/ingress/websocket`：外部 webhook / 企业微信中间层 / WebSocket 网关的归一化入口，接收 `text`、`content` 或 `message` 字段后调用受限命令核心，并返回可直接回复外部平台的 `reply` 文本
+- `POST /api/hub/events`：接收实例上报的 append-only 事件副本，按 `event_id` 去重，仅用于 Hub 时间线展示和审计，不触发任何动作
+- `GET /api/hub/events`：查询最近事件副本
+
+如需接入企业微信自建应用回调，主项目不内置企业微信 XML/AES 协议处理。可选 bridge 位于 `integrations/wecom_bridge/`，说明见 [`docs/integrations/wecom-bridge.md`](docs/integrations/wecom-bridge.md)。飞书、Telegram、Slack 也建议按同样模式实现独立 bridge，把平台消息归一化后转发到 Hub ingress。
+
+这些控制 API 与所有 Hub JSON 汇总接口都使用必需的 Hub Bearer Token 保护。必须在 `hub.nodes.yaml` 的 `hub.auth_token` 中配置强随机 token；缺失或为空时 Hub 会拒绝启动。Hub 默认绑定 `127.0.0.1`；如需跨主机访问，应使用内网、防火墙、VPN、SSH tunnel 或 HTTPS 反向代理，绝不能以空 token 暴露到 `0.0.0.0`。Hub 使用每个节点在 `hub.nodes.yaml` 中配置的独立 token 转发到对应 Dashboard API。响应和页面不应回显节点 token 或其他密钥。事件副本也不应包含 webhook URL、SMTP 密码、Authorization header 或完整配置；Hub 会对常见敏感字段做脱敏，但实例侧仍应只上报必要摘要。
+
+单机实例如需把本地 runtime 事件副本上报到 Hub，可启用 `hub_mirror`。该链路是 best-effort：Hub 不可达时只影响中心事件时间线，不影响实例本地告警通知。
+
+```yaml
+hub_mirror:
+  enabled: true
+  url: "http://127.0.0.1:8099/api/hub/events"
+  token: "monitor-hub-readonly-token"
+  timeout_seconds: 2
+```
 
 Prometheus/Grafana：主服务的 `/metrics` 已包含 runtime、通知、错误计数，以及 per-GPU 的 utilization、memory、power、temperature、device_error 指标。
 
@@ -568,7 +602,7 @@ python -m monitor.agent --config config.yaml --once
 
 - **systemd**：机器重启后自动恢复，适合长期训练/推理节点。
 - **Prometheus/Grafana**：接入统一监控，适合多节点和长期趋势。
-- **Hub**：轻量只读聚合多个 monitor 实例，只看状态，不远程执行命令。
+- **Hub**：状态只读聚合多个 monitor 实例，并提供经 Bearer Token 保护、仅限 `ack`/`silence` 的告警状态控制；不远程执行 shell、systemd 或配置修改。
 - **config migration / release checklist**：用于跨版本升级和发布验证。
 
 这些能力默认不是上手必需项；如果只是看单机 GPU 状态和提醒，保持 `config.minimal.example.yaml` 即可。
@@ -738,7 +772,7 @@ python -m monitor.init_config \
   --example config.example.yaml
 ```
 
-4. 如需同时合并旧 systemd 环境文件：
+4. 如需同时合并旧 systemd 环境文件，用下面的生成命令代替第 3 步，避免重复写入同一目标。
 
 ```bash
 python -m monitor.config_migrate \
@@ -764,7 +798,7 @@ sudo cp /etc/default/gpu-monitor /etc/default/gpu-monitor.bak.$(date +%Y%m%d-%H%
 sudo cp gpu-monitor.env.new /etc/default/gpu-monitor
 ```
 
-5. 重启并验证：
+7. 重启并验证：
 
 ```bash
 sudo systemctl daemon-reload
@@ -777,8 +811,8 @@ journalctl -u gpu-monitor-dashboard -n 100 --no-pager
 
 - 旧配置中仍存在于新版 example 的键会保留旧值
 - 新版新增键会使用 `config.example.yaml` 的默认值补齐
-- 旧版已删除或无法识别的键不会写入新文件
-- 环境文件合并同样只保留新版 `deploy/gpu-monitor.env.example` 中列出的变量
+- 升级命令会保留未知 YAML 字段以免丢失现场配置。请结合预览确认哪些字段仍被当前版本读取
+- 环境文件合并也保留旧文件中的自定义变量。已有配置未启用的新增通知渠道会保持关闭
 - 如需覆盖已有输出文件，可加 `--force`
 
 ## 故障排查

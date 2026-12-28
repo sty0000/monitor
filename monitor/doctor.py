@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import warnings
 import os
 import shutil
 import socket
@@ -397,6 +398,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    warnings.warn("monitor.doctor is a compatibility entrypoint; use monitor.commands_cli for new scripts", DeprecationWarning, stacklevel=2)
     args = parse_args(argv)
     checks = run_doctor(
         config_path=args.config,

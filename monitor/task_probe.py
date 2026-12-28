@@ -1,0 +1,459 @@
+"""Read-only Linux probe. Sent on stdin, no remote installation."""
+import os, re, json, shutil, socket, time, subprocess
+from pathlib import Path
+
+def read(p):
+    try:
+        path = Path(p)
+        if not path.is_file():
+            return ''
+        with path.open(errors='replace') as stream:
+            return stream.read(2 * 1024 * 1024)
+    except OSError: return ''
+
+def smi(kind, fields):
+    try:
+        out = subprocess.check_output(['nvidia-smi','--query-'+kind+'='+fields,
+            '--format=csv,noheader,nounits'],timeout=5,stderr=subprocess.DEVNULL,text=True)
+        return [[a.strip() for a in row.split(',')] for row in out.splitlines()]
+    except Exception: return []
+
+def cpu():
+    a=list(map(int,read('/proc/stat').splitlines()[0].split()[1:9]))
+    return sum(a),a[3]+a[4]
+
+def num(s):
+    try: return round(float(s),1)
+    except ValueError: return None
+
+from collections import deque
+from datetime import datetime
+from statistics import median
+import math
+
+WINDOW = 30 * 60
+
+
+def due_validation(plan, step):
+    freq = plan.get('val_every')
+    return bool(freq and step > plan.get('val_after', 0) and step % freq == 0)
+
+
+def due_save(plan, step):
+    """Only standalone costs. Never add a checkpoint included in a validation."""
+    if not step:
+        return False
+    return bool((plan.get('save_every') and step % plan['save_every'] == 0)
+                or step in plan.get('save_at', ())
+                or (plan.get('save_on_val') and due_validation(plan, step)))
+
+
+def schedule(script, args, cwd, folder, target):
+    """Intervals are in the same units as the log's step and target."""
+    plan = dict(unit=1)
+    try:
+        key = '-opt' if '-opt' in args else '--config'
+        raw = read(cwd / args[args.index(key) + 1])
+        if key == '-opt':
+            def scalar(name, default=0):
+                m = re.search(r'(?m)^\s*'+name+r':\s*(\d+)\s*(?:#.*)?$', raw)
+                return int(m[1]) if m else default
+            unit = max(1, scalar('accum_iter', 1))
+            val = scalar('val_freq')
+            # EVSSM logs the end of validation after model.save(). The
+            # independent recovery snapshot is written after validation.
+            plan.update(unit=unit, val_every=val, kind='basic',
+                        combined=bool(val and scalar('save_checkpoint_freq') == val))
+            if scalar('recovery_every_updates'):
+                plan.update(save_every=scalar('recovery_every_updates') * unit,
+                            save_at=[scalar('recovery_first_update') * unit],
+                            estimate_save=True)
+            if val and target:
+                source = read(cwd / next(a for a in args if a.endswith('train.py')))
+                end = source.partition('End of training.')[2]
+                plan['final_val'] = 'model.validation(' in end
+            return plan
+        cfg = json.loads(raw)
+        if script == 'driver.py':
+            # Some NAFNet configs keep the schedule in the run's meta.json.
+            contract = cfg.get('execution') or {}
+            if not contract and folder:
+                contract = json.loads(read(folder/'meta.json') or '{}').get('contract', {})
+            freq = contract.get('val_interval_updates')
+            if not freq and contract.get('accumulation_steps'):
+                freq = contract.get('val_interval_micro_iterations', 0) // contract['accumulation_steps']
+            plan.update(kind='driver', val_every=freq, combined=True)
+        elif script.startswith('train_vin'):
+            train = cfg.get('training', cfg)
+            save_at = set(train.get('save_at') or [])
+            if target:
+                save_at.add(target)
+            plan.update(kind='json', val_every=train.get('validation_interval'),
+                        save_every=train.get('save_every'), save_at=sorted(save_at),
+                        save_on_val=True)
+            if train.get('epochs_encoder') and train.get('epochs') and target:
+                plan.update(val_after=target*train['epochs_encoder']//train['epochs'],
+                            estimate_save=True)
+    except (ValueError, IndexError, TypeError, KeyError, AttributeError, StopIteration):
+        pass
+    return plan
+
+
+def _rows(lines):
+    """Stream timestamped events. Do not send training logs over SSH."""
+    for line in lines:
+        try:
+            if line.startswith('{'):
+                row = json.loads(line)
+                if not isinstance(row, dict) or not row.get('time'):
+                    continue
+                stamp = row['time']
+                if stamp[-5:-4] in ('+', '-') and stamp[-4:].isdigit():
+                    stamp = stamp[:-2]+':'+stamp[-2:]
+                at = datetime.fromisoformat(stamp).timestamp()
+                if row.get('ready'):
+                    yield 'reset', at, row.get('start', 0), {}
+                    continue
+                step = int(row['update'])
+                if 'val_l1' in row or 'val_normalized_l1' in row:
+                    yield 'val', at, step, row
+                elif 'saved' in row:
+                    yield 'save', at, step, row
+                elif isinstance(row.get('loss'), (float, int)) and math.isfinite(row['loss']):
+                    yield 'train', at, step, row
+                continue
+            if not line.startswith('20'):
+                continue
+            at = datetime.fromisoformat(line[:23].strip().replace(',', '.')).timestamp()
+            if 'resumed mode=' in line or 'Start training from' in line:
+                yield 'reset', at, 0, {}
+                continue
+            if 'validation' in line.lower():
+                m = re.search(r'\bupdate=(\d+)', line)
+                if m or 'Validation ' in line:
+                    yield 'val', at, int(m[1]) if m else None, {}
+                continue
+            m = (re.search(r'iter:\s*([\d,]+),.*l_pix:\s*([\d.eE+-]+)',line)
+                 or re.search(r'\bupdate=(\d+).*?\bloss=([\d.eE+-]+)',line))
+            if m and math.isfinite(float(m[2])):
+                yield 'train', at, int(m[1].replace(',', '')), dict(loss=float(m[2]))
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            continue
+
+
+def log_timing(rows, plan, now):
+    """Keep only a rolling training window, plus per-run overhead observations."""
+    recent, normal = deque(), deque(maxlen=30)
+    vals, saves = [], []
+    result = dict(step=None, loss=None, log_updated_at=None)
+    prev = last = stage = None
+    crossed = False
+    for kind, at, step, row in rows:
+        if kind == 'reset' or (kind == 'train' and prev and step < prev[1]):
+            recent.clear()
+            normal.clear()
+            vals.clear()
+            saves.clear()
+            prev = last = stage = None
+            crossed = False
+            result = dict(step=None, loss=None, log_updated_at=None)
+            if kind == 'reset':
+                continue
+        if kind == 'train':
+            if row.get('stage') != stage:
+                stage = row.get('stage')
+                recent.clear()
+                normal.clear()
+            if prev and step > prev[1] and at >= prev[0]:
+                delta = step - prev[1]
+                elapsed = at - prev[0]
+                # For JSON training records, the step timer ends before
+                # validation and checkpointing. For sparse text logs use
+                # only intervals entirely free of either event.
+                measured = row.get('seconds')
+                scheduled = due_save(plan, prev[1])
+                base = sum(normal)/len(normal) if normal else None
+                if scheduled and plan.get('estimate_save') and last is not None:
+                    expected = measured or (base * delta if base else None)
+                    if expected and at-last < expected+60:
+                        # Average signed residuals before clipping. JSON
+                        # timestamps have only one-second resolution.
+                        saves.append((at, at-last-expected, prev[1], True))
+                seconds = measured
+                if seconds is None and not crossed and not scheduled:
+                    seconds = elapsed
+                if seconds and math.isfinite(seconds) and seconds > 0:
+                    rate = seconds/delta
+                    if not base or rate <= 3*base:
+                        normal.append(rate)
+                        recent.append((prev[0], at, delta, seconds))
+                while recent and recent[0][0] < at-WINDOW:
+                    recent.popleft()
+            prev = (at, step)
+            last = at
+            crossed = False
+            result.update(step=step, loss=row['loss'], log_updated_at=at)
+            if stage is not None:
+                result['stage'] = stage
+        elif prev and at >= last:
+            if step is None:
+                step = prev[1]
+            if kind == 'val':
+                # NAFNet logs every 100 updates but validates every 625.
+                # Interpolate only the part before validation.
+                missing = step-prev[1]
+                if missing < 0 or (missing and not normal):
+                    continue
+                duration = row.get('seconds_val')
+                if duration is None:
+                    duration = at-last-(missing*median(normal) if missing else 0)
+                if duration > 0 and math.isfinite(duration):
+                    vals.append((at, duration, step, bool(missing)))
+                result.update(step=step, log_updated_at=at)
+            elif kind == 'save' and step == prev[1]:
+                saves.append((at, at-last, step, False))
+            crossed = True
+            last = at
+
+    if prev is None:
+        return result
+    # The start/end stamps are used for polling accounting only. ETA uses
+    # durations, never the interval between two dashboard refreshes.
+    def summarize(events, prefix):
+        if events:
+            result[prefix+'_avg_seconds'] = round(max(0, sum(e[1] for e in events)/len(events)), 5)
+            result[prefix+'_last_step'] = events[-1][2]
+            result[prefix+'_last_at'] = events[-1][0]
+            result[prefix+'_last_seconds'] = round(max(0, events[-1][1]), 3)
+            result[prefix+'_samples'] = len(events)
+            result[prefix+'_events'] = [[end, max(0, sec), approx]
+                                        for end, sec, _, approx in events if end >= now-WINDOW]
+    summarize(vals, 'validation')
+    summarize(saves, 'save')
+    result['validation_at_step'] = sum(1 for v in vals if v[2] == result['step'])
+    if recent:
+        result['rolling'] = dict(start=recent[0][0], end=recent[-1][1],
+                                 units=sum(x[2] for x in recent),
+                                 seconds=sum(x[3] for x in recent))
+    return result
+
+
+def latest(p, plan=None, now=None):
+    try:
+        if not p.is_file():
+            raise OSError('not a regular log')
+        # Bound the work per sampling cycle, even for long-running training.
+        with p.open(encoding='utf-8', errors='replace') as f:
+            offset = p.stat().st_size - 8 * 1024 * 1024
+            if offset > 0:
+                f.seek(offset)
+                f.readline()
+            return log_timing(_rows(f), plan or {}, time.time() if now is None else now)
+    except (OSError, ValueError, TypeError, OverflowError):
+        return dict(step=None, loss=None, log_updated_at=None)
+
+def process_started_at(proc):
+    try:
+        fields = read(proc / 'stat').split()
+        start_ticks = int(fields[21])
+        btime = next(int(x.split()[1]) for x in read('/proc/stat').splitlines() if x.startswith('btime '))
+        return btime + start_ticks / os.sysconf(os.sysconf_names['SC_CLK_TCK'])
+    except (IndexError, StopIteration, TypeError, ValueError, OSError):
+        return None
+
+def task_target(script, args, cwd=None):
+    """Read the configured update budget without importing the training code."""
+    try:
+        config_key = next((key for key in ('--config', '-opt') if key in args), None)
+        if config_key is None:
+            return None
+        cfg = Path(args[args.index(config_key) + 1])
+        if not cfg.is_absolute():
+            cfg = ((cwd or Path.cwd()) / cfg).resolve()
+        raw = read(cfg)
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            obj = {}
+        if isinstance(obj, dict):
+            # Training configs use several equivalent nesting conventions.
+            # AirNet's matched baseline stores the contract at
+            # training.optimizer_updates.
+            containers = [obj]
+            for section in ('training', 'execution', 'train'):
+                value = obj.get(section, {})
+                if isinstance(value, dict):
+                    containers.append(value)
+            for container in containers:
+                for key in ('updates', 'optimizer_updates', 'total_updates', 'total_iter'):
+                    if isinstance(container.get(key), int):
+                        return container[key]
+        # BasicSR-style YAML configs are intentionally parsed with a narrow
+        # scalar regex so the probe stays dependency-free.
+        for key in ('total_iter', 'total_updates', 'updates'):
+            match = re.search(rf'(?m)^\s*{re.escape(key)}\s*:\s*(\d+)\s*$', raw)
+            if match:
+                return int(match[1])
+    except (ValueError, IndexError, OSError):
+        pass
+    # The NAFNet driver keeps its update contract in the script rather than
+    # in each run JSON. Reading the literal avoids importing the training code.
+    if script == 'driver.py':
+        try:
+            driver = next(Path(x) for x in args if x.endswith('/driver.py') or x.endswith('\\driver.py'))
+            raw = read(driver)
+            match = re.search(r'(?m)["\']updates["\']\s*:\s*(\d+)', raw)
+            if match:
+                return int(match[1])
+        except (StopIteration, OSError):
+            pass
+    return None
+
+def lap15_progress(root, now):
+    # worker.py commits each completed shard by atomic rename. Ignore .part.
+    times=[]
+    done=0
+    for weight in ('0000','0400','0425','0450','0600'):
+        for seed in (42,48,73):
+            folder=root/'out'/'nih'/f'l{weight}_s{seed}'
+            stamps=[p.stat().st_mtime for p in folder.glob('*.jsonl')
+                    if re.fullmatch(r'[0-9]{5}',p.stem) and int(p.stem)<25596
+                    and int(p.stem)%256==0 and p.stat().st_size]
+            done+=int(len(stamps)==100)
+            times.extend(stamps)
+    recent=sorted(t for t in times if now-WINDOW<=t<=now)
+    info=dict(step=len(times),target=1500,plan=dict(kind='lap15',unit=1),
+              completed_groups=done,log_updated_at=max(times,default=0))
+    if len(recent)>1 and recent[-1]-recent[0]>=900:
+        info['rolling']=dict(start=recent[0],end=recent[-1],units=len(recent)-1,
+                             seconds=recent[-1]-recent[0])
+    return info
+
+
+def lap15_activity(proc, args, script, root):
+    # Reports and ledgers survive completion. Only live processes belong on a node card.
+    if script not in ('finish.py','launch.py','worker.py','report.py','combine.py'):
+        return None
+    if 'smoke' in args or not Path(args[0]).name.startswith('python'):
+        return None
+    if (proc/'cwd').readlink() != root:
+        return None
+    idx=next((i for i,arg in enumerate(args) if arg.endswith('.py')),None)
+    if idx is None or root/args[idx] != root/script:
+        return None
+    if script=='combine.py':
+        return 'nih','汇总中'
+    if len(args)<=idx+1 or args[idx+1] not in ('vin','nih'):
+        return None
+    return args[idx+1],{'finish.py':'准备中','launch.py':'推理中',
+                        'worker.py':'推理中','report.py':'汇总中'}[script]
+
+
+def evaluation_status(active):
+    parts=[]
+    for dataset,label in (('vin','Vin'),('nih','NIH')):
+        for phase in ('汇总中','推理中','准备中'):
+            if (dataset,phase) in active:
+                parts.append(f'{label} {phase}')
+                break
+    return ' · '.join(parts)
+
+
+def collect_tasks(apps: dict[str, str], *, selected_only: bool = False) -> tuple[list[dict], str]:
+    """Share the Linux task/log reader between Agent and the standalone SSH probe."""
+    if not Path('/proc/self').exists():
+        raise OSError("task inspection requires Linux /proc")
+    tasks={}
+    active_evaluations=set()
+    lap_root=Path.home()/'lap15_1225'
+    for proc in Path('/proc').glob('[0-9]*'):
+        if selected_only and proc.name not in apps:
+            continue
+        try:
+            pid=proc.name
+            args=read(proc/'cmdline').strip('\0').split('\0')
+            scripts=[Path(x).name for x in args if x.endswith('.py')]
+            if not scripts and '-m' in args and args.index('-m')+1<len(args):
+                scripts=[args[args.index('-m')+1]]
+            script=scripts[-1] if scripts else Path(apps.get(pid,'GPU')).name
+            activity=lap15_activity(proc,args,script,lap_root)
+            if activity:
+                active_evaluations.add(activity)
+            if pid not in apps and not any(re.search('train|finetune|driver.py|inference|evaluate',s,re.I) for s in scripts): continue
+            name=re.sub('[^a-zA-Z0-9_.-]','_',script)[:65]
+            lap15=(script=='worker.py' and activity==('nih','推理中'))
+            if lap15:
+                name='NAFNet1024 + DDBE · NIH 15 组推理（分片，不含汇总）'
+            folder=log=None
+            def path(key):
+                v=Path(args[args.index(key)+1])
+                return v if v.is_absolute() else (proc/'cwd').readlink() / v
+            if script in ('train.py', 'train_vin_ddp.py', 'train_vin_ddp_resilient.py'):
+                cwd=(proc/'cwd').readlink()
+                name+=' · '+cwd.name[:60] if script=='train.py' else ''
+                try:
+                    out=(proc/'fd/1').readlink()
+                    if out.suffix=='.log' and out.is_file(): log=out
+                except OSError: pass
+            if script=='driver.py' and '--config' in args:
+                cfg=path('--config')
+                label=cfg.stem.removeprefix('config_')
+                if label=='config': label=cfg.parent.name
+                if '--resume' in args: folder=path('--resume').parent.parent
+                elif cfg.is_relative_to(Path.home()):
+                    info=json.loads(read(cfg))
+                    folder=Path(info['output_root'])/info.get('run_name',label)
+                name+=' · '+label[:75]
+            elif script.startswith('train_vin') and '--output' in args:
+                folder=path('--output')
+                name+=' · '+folder.name
+            if name not in tasks or (log and tasks[name]['step'] is None):
+                cwd=(proc/'cwd').readlink()
+                target=task_target(script,args,cwd)
+                plan=schedule(script,args,cwd,folder,target)
+                info=dict(step=None,loss=None)
+                if log: info=latest(log,plan)
+                elif folder and (folder.resolve().is_relative_to(Path.home()) or folder.resolve().is_relative_to('/data/nafnet_ddbe_lap_multiseed_20261218/experiments')):
+                    info=latest(folder/('run.log' if script=='driver.py' else 'updates.jsonl'),plan)
+                tasks[name]=dict(name=name,pids=tasks.get(name,{}).get('pids',[]),
+                                 target=target,plan=plan,**info)
+            if lap15 and 'completed_groups' not in tasks[name]:
+                tasks[name].update(lap15_progress(cwd,time.time()))
+            if pid in apps:
+                tasks[name]['pids'].append(pid)
+                started=process_started_at(proc)
+                if started is not None:
+                    tasks[name].setdefault('_stopped', []).append(read(proc/'stat').rsplit(')',1)[-1].strip()[:1] in ('T','t'))
+                    tasks[name].setdefault('_process_starts', []).append(started)
+        except Exception:
+            if proc.name in apps: tasks.setdefault('GPU',dict(name='GPU',pids=[],step=None,loss=None))['pids'].append(proc.name)
+    for task in tasks.values():
+        stopped=task.pop('_stopped', [])
+        task['stopped']=bool(stopped and all(stopped))
+        starts=task.pop('_process_starts', [])
+        if starts:
+            task['process_started_at']=min(starts)
+        task['pids']=sorted(set(task.get('pids', [])))
+    return list(tasks.values())[:25], evaluation_status(active_evaluations)
+
+
+def collect():
+    start=cpu()
+    gpus=[]
+    for row in smi('gpu','index,name,temperature.gpu,utilization.gpu,memory.used,memory.total,power.draw,power.limit,fan.speed'):
+        if len(row)==9: gpus.append([row[0],row[1]]+list(map(num,row[2:])))
+    apps={r[0]:r[1] for r in smi('compute-apps','pid,process_name') if len(r)==2 and r[0].isdigit()}
+    tasks,evaluation=collect_tasks(apps)
+    time.sleep(.3)
+    end=cpu()
+    memory={x.split(':')[0]:int(x.split()[1]) for x in read('/proc/meminfo').splitlines()}
+    disk=shutil.disk_usage(Path.home())
+    print(json.dumps(dict(host=socket.gethostname(),boot=read('/proc/sys/kernel/random/boot_id').strip(),
+        uptime=int(float(read('/proc/uptime').split()[0])),cpu=round(100*(1-(end[1]-start[1])/max(1,end[0]-start[0])),1),
+        ram=round(100*(1-memory['MemAvailable']/memory['MemTotal']),1),free=round(disk.free/2**30,1),
+        disk=round(100*disk.used/disk.total,1),gpus=gpus,tasks=tasks,
+        evaluation=evaluation)))
+
+
+if __name__ == '__main__':
+    collect()

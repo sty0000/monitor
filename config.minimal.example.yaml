@@ -13,6 +13,10 @@ monitor:
   command_timeout_seconds: 8
   gpu_ids: []
 
+training:
+  mode: "process"  # See config.example.yaml for filesystem markers.
+  collect_tasks: false  # Set true to read Linux /proc and training logs for the dashboard.
+
 threshold:
   usage_percent: 20
   idle_minutes: 10
@@ -63,6 +67,12 @@ history:
   retention_days: 7
   rotate_keep_files: 3
   query_default_limit: 120
+
+hub_mirror:
+  enabled: false
+  url: "http://127.0.0.1:8099/api/hub/events"
+  token: ""
+  timeout_seconds: 2
 
 notify:
   control:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -48,11 +49,22 @@ def _redact_secret(value: str) -> str:
 
 
 @dataclass(frozen=True)
+class TrainingProbeConfig:
+    mode: str = "process"
+    heartbeat_path: str = ""
+    checkpoint_path: str = ""
+    completion_path: str = ""
+    stalled_after_seconds: float = 0
+    collect_tasks: bool = False
+
+
+@dataclass(frozen=True)
 class MonitorConfig:
     instance_name: str = "gpu-monitor"
     interval_seconds: int = 15
     command_timeout_seconds: int = 8
     gpu_ids: list[int] = field(default_factory=list)
+    training: TrainingProbeConfig = field(default_factory=TrainingProbeConfig)
 
 
 @dataclass(frozen=True)
@@ -153,6 +165,14 @@ class HubConfig:
 
 
 @dataclass(frozen=True)
+class HubMirrorConfig:
+    enabled: bool = False
+    url: str = ""
+    token: str = ""
+    timeout_seconds: float = 2.0
+
+
+@dataclass(frozen=True)
 class SMTPConfig:
     enabled: bool = False
     host: str = ""
@@ -247,6 +267,7 @@ class NotifyConfig:
 
 @dataclass(frozen=True)
 class AppConfig:
+    schema_version: int = 1
     scenario_profile: str = "custom"
     monitor: MonitorConfig = field(default_factory=MonitorConfig)
     platform: PlatformConfig = field(default_factory=PlatformConfig)
@@ -258,7 +279,13 @@ class AppConfig:
     history: HistoryConfig = field(default_factory=HistoryConfig)
     scenario_messages: ScenarioMessagesConfig = field(default_factory=ScenarioMessagesConfig)
     profile_templates: dict[str, Any] = field(default_factory=dict)
+    hub_mirror: HubMirrorConfig = field(default_factory=HubMirrorConfig)
     notify: NotifyConfig = field(default_factory=NotifyConfig)
+
+    @property
+    def training(self) -> TrainingProbeConfig:
+        # Both runtime and --once pass MonitorConfig to the collector.
+        return self.monitor.training
 
     def warnings(self) -> list[str]:
         warnings: list[str] = []
@@ -271,6 +298,11 @@ class AppConfig:
     def redacted_summary(self) -> dict[str, Any]:
         return {
             "scenario_profile": self.scenario_profile,
+            "training": {
+                "mode": self.training.mode,
+                "stalled_after_seconds": self.training.stalled_after_seconds,
+                "collect_tasks": self.training.collect_tasks,
+            },
             "monitor": {
                 "instance_name": self.monitor.instance_name,
                 "interval_seconds": self.monitor.interval_seconds,
@@ -329,6 +361,12 @@ class AppConfig:
                 "event_log_path": self.logging.event_log_path,
             },
             "metrics": {"enabled": self.metrics.enabled},
+            "hub_mirror": {
+                "enabled": self.hub_mirror.enabled,
+                "url": _redact_secret(self.hub_mirror.url),
+                "token": _redact_secret(self.hub_mirror.token),
+                "timeout_seconds": self.hub_mirror.timeout_seconds,
+            },
             "notify": {
                 "control": {
                     "enabled": self.notify.control.enabled,
@@ -395,15 +433,33 @@ def _parse_int_list(values: Any) -> list[int]:
 def _validate(config: AppConfig) -> AppConfig:
     from .profile_templates import available_profile_templates
 
+    if not 1 <= config.dashboard.port <= 65535:
+        raise ConfigError("dashboard.port must be between 1 and 65535")
+    finite_values = {
+        "monitor.interval_seconds": config.monitor.interval_seconds,
+        "monitor.command_timeout_seconds": config.monitor.command_timeout_seconds,
+        "hub_mirror.timeout_seconds": config.hub_mirror.timeout_seconds,
+    }
+    if any(not math.isfinite(value) for value in finite_values.values()):
+        raise ConfigError("timeout and interval values must be finite")
+    if config.schema_version < 1:
+        raise ConfigError("schema_version must be >= 1")
     templates = available_profile_templates(config.profile_templates)
+
     if config.scenario_profile not in templates:
         raise ConfigError("unknown scenario_profile: " + config.scenario_profile + "; use a built-in profile or define it in profile_templates")
     if config.monitor.interval_seconds <= 0:
         raise ConfigError("monitor.interval_seconds must be > 0")
     if config.monitor.command_timeout_seconds <= 0:
         raise ConfigError("monitor.command_timeout_seconds must be > 0")
-    if config.dashboard.port <= 0:
-        raise ConfigError("dashboard.port must be > 0")
+    if config.training.mode not in {"process", "filesystem"}:
+        raise ConfigError("training.mode must be process or filesystem")
+    if not math.isfinite(config.training.stalled_after_seconds) or config.training.stalled_after_seconds < 0:
+        raise ConfigError("training.stalled_after_seconds must be finite and >= 0")
+    if config.training.mode == "filesystem" and not any((
+        config.training.heartbeat_path, config.training.checkpoint_path, config.training.completion_path,
+    )):
+        raise ConfigError("training.mode=filesystem requires a heartbeat, checkpoint or completion path")
     if config.platform.profile not in {"auto", "generic_nvidia", "dgx_spark"}:
         raise ConfigError("platform.profile must be one of auto/generic_nvidia/dgx_spark")
     if not config.platform.telemetry_order:
@@ -439,6 +495,10 @@ def _validate(config: AppConfig) -> AppConfig:
         raise ConfigError("history.rotate_keep_files must be >= 0")
     if config.history.query_default_limit <= 0:
         raise ConfigError("history.query_default_limit must be > 0")
+    if config.hub_mirror.timeout_seconds <= 0:
+        raise ConfigError("hub_mirror.timeout_seconds must be > 0")
+    if config.hub_mirror.enabled and not config.hub_mirror.url.strip():
+        raise ConfigError("hub_mirror.url is required when hub_mirror.enabled=true")
     if config.notify.strategy.mode != "failover":
         raise ConfigError("notify.strategy.mode must be failover")
     if not config.notify.strategy.order:
@@ -459,11 +519,41 @@ def _validate(config: AppConfig) -> AppConfig:
     return config
 
 
+def _training_config(raw: Any, base: Path) -> TrainingProbeConfig:
+    if not isinstance(raw, dict):
+        raise ConfigError("training must be a mapping")
+    collect_tasks = raw.get("collect_tasks", False)
+    if not isinstance(collect_tasks, bool):
+        raise ConfigError("training.collect_tasks must be a boolean")
+
+    def marker_path(key: str) -> str:
+        value = raw.get(key)
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            raise ConfigError(f"training.{key} must be a path string")
+        return str(base / value.strip()) if value.strip() else ""
+
+    try:
+        stalled_after_seconds = float(raw.get("stalled_after_seconds", 0))
+    except (ValueError, TypeError) as exc:
+        raise ConfigError("training.stalled_after_seconds must be numeric") from exc
+    return TrainingProbeConfig(
+        mode=str(raw.get("mode", "process")).strip().lower(),
+        heartbeat_path=marker_path("heartbeat_path"),
+        checkpoint_path=marker_path("checkpoint_path"),
+        completion_path=marker_path("completion_path"),
+        stalled_after_seconds=stalled_after_seconds,
+        collect_tasks=collect_tasks,
+    )
+
+
 def load_config(path: Path) -> AppConfig:
     with path.open("r", encoding="utf-8") as handle:
         raw = yaml.safe_load(handle) or {}
 
     monitor = raw.get("monitor", {})
+    training = raw.get("training", {})
     platform = raw.get("platform", {})
     threshold = raw.get("threshold", {})
     alert = raw.get("alert", {})
@@ -472,6 +562,7 @@ def load_config(path: Path) -> AppConfig:
     logging_cfg = raw.get("logging", {})
     metrics = raw.get("metrics", {})
     history = raw.get("history", {})
+    hub_mirror = raw.get("hub_mirror", {})
     scenario_messages = raw.get("scenario_messages", {})
 
     recovery = alert.get("recovery", {})
@@ -490,12 +581,14 @@ def load_config(path: Path) -> AppConfig:
     dingtalk = notify.get("dingtalk", {})
 
     config = AppConfig(
+        schema_version=int(raw.get("schema_version", 1)),
         scenario_profile=str(raw.get("scenario_profile", "custom")),
         monitor=MonitorConfig(
             instance_name=str(monitor.get("instance_name", "gpu-monitor")),
             interval_seconds=int(monitor.get("interval_seconds", 15)),
             command_timeout_seconds=int(monitor.get("command_timeout_seconds", 8)),
             gpu_ids=_parse_int_list(monitor.get("gpu_ids", [])),
+            training=_training_config(training, path.parent),
         ),
         platform=PlatformConfig(
             profile=str(platform.get("profile", "auto")),
@@ -560,6 +653,12 @@ def load_config(path: Path) -> AppConfig:
             no_process_hint=str(scenario_messages.get("no_process_hint", "")),
         ),
         profile_templates=dict(raw.get("profile_templates", {}) or {}),
+        hub_mirror=HubMirrorConfig(
+            enabled=_parse_bool(hub_mirror.get("enabled", False), False),
+            url=str(hub_mirror.get("url", "")),
+            token=str(hub_mirror.get("token", "")),
+            timeout_seconds=float(hub_mirror.get("timeout_seconds", 2)),
+        ),
         notify=NotifyConfig(
             control=NotifyControlConfig(
                 enabled=_env_bool("GPU_MONITOR_NOTIFY_ENABLED", _parse_bool(notify_control.get("enabled", True), True)),

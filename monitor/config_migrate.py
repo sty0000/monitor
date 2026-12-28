@@ -8,13 +8,18 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
-
-EnvEntry = tuple[str, str | None]
+from uuid import uuid4
 
 import yaml
 
+from .backup_manager import copy_new_backup
+from .config import KNOWN_NOTIFY_CHANNELS
+
+EnvEntry = tuple[str, str | None]
 SECRET_KEYWORDS = {"token", "secret", "password", "webhook", "url", "chat_id"}
+CURRENT_SCHEMA_VERSION = 1
 
 
 @dataclass
@@ -33,10 +38,18 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(f"config file not found: {path}")
     with path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
+        data = yaml.safe_load(handle)
+    if data is None:
+        data = {}
     if not isinstance(data, dict):
         raise ValueError(f"config file must contain a YAML mapping: {path}")
     return data
+
+
+def _with_schema_version(data: dict[str, Any]) -> dict[str, Any]:
+    result = copy.deepcopy(data)
+    result.setdefault("schema_version", CURRENT_SCHEMA_VERSION)
+    return result
 
 
 def _is_secret_path(path: str) -> bool:
@@ -147,7 +160,7 @@ def read_env_file(path: Path) -> list[EnvEntry]:
     return entries
 
 
-def build_merged_env(example_env_path: Path, old_env_path: Path) -> list[EnvEntry]:
+def build_merged_env(example_env_path: Path, old_env_path: Path, *, preserve_unknown: bool = False) -> list[EnvEntry]:
     example_entries = read_env_file(example_env_path)
     old_values = {key: value for key, value in read_env_file(old_env_path) if value is not None}
     merged: list[EnvEntry] = []
@@ -156,6 +169,9 @@ def build_merged_env(example_env_path: Path, old_env_path: Path) -> list[EnvEntr
             merged.append((key, None))
             continue
         merged.append((key, old_values.get(key, example_value)))
+    if preserve_unknown:
+        known = {key for key, value in example_entries if value is not None}
+        merged.extend((key, value) for key, value in old_values.items() if key not in known)
     return merged
 
 
@@ -175,20 +191,31 @@ def write_env_file(entries: list[EnvEntry], output_path: Path, force: bool = Fal
 
 
 def write_merged_env(example_env_path: Path, old_env_path: Path, output_path: Path, force: bool = False) -> None:
-    write_env_file(build_merged_env(example_env_path, old_env_path), output_path, force=force)
+    entries = build_merged_env(example_env_path, old_env_path, preserve_unknown=True)
+    write_env_file(entries, output_path, force=force)
 
 
 def build_merged_config(example_path: Path, old_config_path: Path) -> dict[str, Any]:
-    example = _read_yaml(example_path)
-    old_config = _read_yaml(old_config_path)
+    example = _with_schema_version(_read_yaml(example_path))
+    old_config = _with_schema_version(_read_yaml(old_config_path))
     return _merge_known_keys(example, old_config)
 
 
 def build_migration_plan(example_path: Path, old_config_path: Path) -> ConfigMigrationPlan:
-    example = _read_yaml(example_path)
-    old_config = _read_yaml(old_config_path)
+    example = _with_schema_version(_read_yaml(example_path))
+    old_config = _with_schema_version(_read_yaml(old_config_path))
     plan = ConfigMigrationPlan(old_config=old_config, example_config=example, merged_config={})
     plan.merged_config = _merge_with_report(example, old_config, "", plan)
+    # An enabled example transport is not consent to contact it on upgrade.
+    previous = old_config.get("notify")
+    merged = plan.merged_config.get("notify")
+    if isinstance(merged, dict):
+        for channel in KNOWN_NOTIFY_CHANNELS:
+            old_channel = previous.get(channel) if isinstance(previous, dict) else None
+            new_channel = merged.get(channel)
+            if isinstance(new_channel, dict) and "enabled" in new_channel:
+                if not isinstance(old_channel, dict) or old_channel.get("enabled") is None:
+                    new_channel["enabled"] = False
     example_paths = _leaf_paths(example)
     old_paths = _leaf_paths(old_config)
     plan.removed_paths = sorted(old_paths - example_paths)
@@ -242,19 +269,19 @@ def write_migration_output(plan: ConfigMigrationPlan, output_path: Path, force: 
 
 
 def apply_migration(plan: ConfigMigrationPlan, config_path: Path, backup_dir: Path | None = None) -> Path:
+    if config_path.is_symlink():
+        raise ValueError("migrate the actual config file instead of replacing a symlink")
+    if _with_schema_version(_read_yaml(config_path)) != plan.old_config:
+        raise ValueError("config changed after preview; regenerate the migration plan")
     backup_root = backup_dir or config_path.parent
-    backup_root.mkdir(parents=True, exist_ok=True)
-    backup_path = backup_root / f"{config_path.name}.bak.{time.strftime('%Y%m%d-%H%M%S')}"
-    tmp_path = config_path.with_name(f".{config_path.name}.upgrade-{os.getpid()}.tmp")
-    shutil.copy2(config_path, backup_path)
-    try:
-        tmp_path.write_text(_dump_yaml(plan.merged_config), encoding="utf-8", newline="")
-        os.replace(tmp_path, config_path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        shutil.copy2(backup_path, config_path)
-        raise
+    backup_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    backup_path = backup_root / f"{config_path.name}.bak.{time.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex}"
+    copy_new_backup(config_path, backup_path)
+    with NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=config_path.parent,
+                            prefix=f".{config_path.name}.upgrade-", suffix=".tmp", delete=False) as staged:
+        staged.write(_dump_yaml(plan.merged_config))
+    shutil.copymode(config_path, staged.name)
+    os.replace(staged.name, config_path)
     return backup_path
 
 
@@ -284,6 +311,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    if (args.old_env is None) != (args.env_output is None):
+        raise SystemExit("--old-env and --env-output must be used together")
+    if args.apply and args.old_env is not None:
+        raise SystemExit("--apply only updates YAML; generate an environment file separately")
     plan = build_migration_plan(args.example, args.old)
     preview = render_migration_preview(plan)
     if args.dry_run:
@@ -297,9 +328,7 @@ def main() -> int:
     write_migration_output(plan, args.output, force=args.force)
     print(preview, end="")
     print(f"wrote upgraded config: {args.output}")
-    if args.old_env is not None or args.env_output is not None:
-        if args.old_env is None or args.env_output is None:
-            raise SystemExit("--old-env and --env-output must be used together")
+    if args.old_env is not None and args.env_output is not None:
         write_merged_env(args.env_example, args.old_env, args.env_output, force=args.force)
         print(f"wrote merged env: {args.env_output}")
     return 0

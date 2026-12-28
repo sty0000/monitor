@@ -1,0 +1,4 @@
+# Optional protected phone login and Windows WeCom binding
+tornado>=6.3
+pywin32>=306; sys_platform == "win32"
+Send2Trash>=1.8; sys_platform == "win32"

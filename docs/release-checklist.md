@@ -5,6 +5,8 @@
 - 检查 `docs/compatibility-matrix.md` 是否仍符合目标 Python、Ubuntu/DGX OS、driver、DCGM、Prometheus/Grafana 版本。
 - 运行 `python -m py_compile monitor/*.py tests/*.py`。
 - 运行 `python -m pytest tests -q`。
+- 运行 `cd integrations/wecom_bridge && python -m pytest tests -q`，确认空 `allowed_users` 拒绝发送者且 `allow_all_users` 仅通过显式 opt-in 放行。
+- Hub security smoke：缺少/错误 Hub Bearer Token 的 summary、ack、silence、ingress 和 events 请求均返回 401；缺少 `hub.auth_token` 的 CLI 启动必须失败。
 - 运行 text-file-hygiene 扫描本次修改的文本文件。
 - 运行 `python -m monitor.doctor --config config.example.yaml --env deploy/gpu-monitor.env.example --skip-network-checks --skip-systemd-checks --json`。
 
@@ -21,10 +23,14 @@
 - Compile: run `python -m py_compile` with an explicit file list for `monitor/*.py` and `tests/*.py`.
   Expected result: command exits 0.
 - Tests: run `python -m pytest tests -q -p no:cacheprovider --basetemp=C:\tmp\monitor-pytest-release`.
-  Expected result: all tests pass without using project-local pytest cache directories.
+  Expected result: all core tests pass without using project-local pytest cache directories.
+- Bridge tests: run `cd integrations/wecom_bridge && python -m pytest tests -q`.
+  Expected result: bridge authorization rejects an empty allowlist by default; only explicit `allow_all_users: true` permits every verified sender.
+- Hub authorization: exercise summary, ack, silence, ingress and event APIs with missing/wrong/correct Bearer tokens, then start the CLI with and without `hub.auth_token`.
+  Expected result: all Hub APIs return 401 without the correct token, and the CLI refuses a missing token before binding a port.
 - Doctor: run `python -m monitor.doctor --config config.example.yaml --env deploy/gpu-monitor.env.example --skip-network-checks --skip-systemd-checks --json`.
   Expected result: JSON output is parseable and contains no secret values.
-- Config migration: run `python -m monitor.config_migrate --current config.example.yaml --example config.example.yaml --dry-run`.
+- Config migration: run `python -m monitor.config_migrate --old config.example.yaml --example config.example.yaml --dry-run`.
   Expected result: preview completes without writing files.
 - Deploy examples: parse Prometheus/Grafana examples with PyYAML and `python -m json.tool`.
   Expected result: every example parses successfully.

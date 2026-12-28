@@ -4,7 +4,11 @@ import subprocess
 import pytest
 
 from monitor.collector import CollectorError, GPUCollector
-from monitor.config import PlatformConfig
+from monitor.config import MonitorConfig, PlatformConfig, load_config
+
+
+BASE_GPU_QUERY = "--query-gpu=index,uuid,utilization.gpu,memory.used,power.draw,temperature.gpu"
+GPU_QUERY = BASE_GPU_QUERY + ",memory.total,power.limit,fan.speed"
 
 
 class StubCollector(GPUCollector):
@@ -14,6 +18,9 @@ class StubCollector(GPUCollector):
 
     def _run(self, args: list[str], timeout_seconds: int) -> str:
         return self.outputs.pop(0)
+
+    def _run_process_list(self, timeout_seconds: int) -> str:
+        return ""
 
     def detect_platform(self, platform_config, timeout_seconds: int):
         return {
@@ -41,7 +48,130 @@ def test_collect_sample_reuses_single_gpu_snapshot() -> None:
     sample = collector.collect_sample(type("cfg", (), {"command_timeout_seconds": 8, "gpu_ids": []})())
     assert sample["gpu_count"] == 2
     assert sample["gpus"][0]["compute_pids"] == [123]
+    assert sample["gpus"][0]["power_limit_w"] is None
+    assert sample["gpus"][0]["fan_speed_percent"] is None
 
+
+def test_rank_aggregation_only_counts_unique_pids_on_selected_gpus() -> None:
+    collector = StubCollector([
+        "0, GPU-0, 80, 1000, 200, 60\n1, GPU-1, 10, 2000, 180, 65\n",
+        "GPU-0, 123\nGPU-0, 123\nGPU-1, 456\n",
+    ])
+    sample = collector.collect_sample(MonitorConfig(gpu_ids=[0]))
+    assert sample["training"]["details"] == {"process_count": 1, "process_ids": (123,)}
+
+
+def test_filesystem_mode_reaches_collector_from_yaml(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "dashboard: {auth: {enabled: false}}\n"
+        "training: {mode: filesystem, heartbeat_path: heartbeat, completion_path: done}\n",
+        encoding="utf-8",
+    )
+    config = load_config(path)
+    collector = StubCollector(["0, GPU-0, 80, 1000, 200, 60\n", "GPU-0, 123\n"] * 3)
+    first = collector.collect_sample(config.monitor, config.platform)
+    assert first["training"]["status"] == "UNKNOWN"
+    (tmp_path / "heartbeat").touch()
+    active = collector.collect_sample(config.monitor, config.platform)
+    assert active["training"]["source"] == "filesystem"
+    assert active["training"]["status"] == "RUNNING"
+    assert active["training"]["heartbeat_age_seconds"] >= 0
+    assert active["training"]["last_progress_at"]
+    (tmp_path / "done").touch()
+    assert collector.collect_sample(config.monitor, config.platform)["training"]["status"] == "COMPLETED"
+
+
+def test_host_fields_follow_ssh_probe_units_without_waiting(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    collector = GPUCollector()
+    cpu_lines = iter(["cpu 10 20 10 55 5 0 0 0 1 10", "cpu 20 30 15 125 10 0 0 0 5 25"])
+
+    def read(path):
+        if path.name == "stat":
+            return next(cpu_lines)
+        return {"boot_id": "boot-123\n", "uptime": "901.7 772.1\n"}[path.name]
+
+    monkeypatch.setattr(collector, "_read_text_file", read)
+    monkeypatch.setattr("monitor.collector.socket.gethostname", lambda: "host-a")
+    monkeypatch.setattr("monitor.collector.shutil.disk_usage", lambda _: SimpleNamespace(
+        total=4 * 2**30, free=2**30, used=3 * 2**30,
+    ))
+    assert collector.query_host_stats()["cpu"] is None
+    assert collector.query_host_stats() == {
+        "cpu": 25.0, "host": "host-a", "boot": "boot-123", "uptime": 901, "free": 1.0, "disk": 75.0,
+    }
+
+
+def test_old_driver_uses_legacy_gpu_columns_after_first_rejection(monkeypatch) -> None:
+    collector = GPUCollector()
+    calls = []
+
+    def run(args, timeout_seconds):
+        calls.append(args[0])
+        if args[0] == GPU_QUERY:
+            raise CollectorError("Unknown field power.limit", "command_failed")
+        return "0, GPU-0, 10, 1000, 120, 52\n"
+
+    monkeypatch.setattr(collector, "_run", run)
+    assert collector.query_gpu_stats(3)[0].power_limit_w is None
+    assert collector.query_gpu_stats(3)[0].temperature_c == 52
+    assert calls == [GPU_QUERY, BASE_GPU_QUERY, BASE_GPU_QUERY]
+
+
+def test_task_probe_is_opt_in_and_isolated(monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from monitor.config import TrainingProbeConfig
+
+    collect = Mock(side_effect=[([{"name": "training"}], "validating"), OSError("probe unavailable")])
+    monkeypatch.setitem(sys.modules, "monitor.task_probe", SimpleNamespace(collect_tasks=collect))
+    collector = StubCollector(["0, GPU-0, 80, 1000, 200, 60\n", "GPU-0, 123\n"] * 3)
+    default = collector.collect_sample(MonitorConfig())
+    collect.assert_not_called()
+    assert "tasks" not in default and "evaluation" not in default
+    enabled = MonitorConfig(training=TrainingProbeConfig(collect_tasks=True))
+    sample = collector.collect_sample(enabled)
+    collect.assert_called_once_with({"123": "GPU"})
+    assert sample["tasks"] == [{"name": "training"}]
+    assert sample["evaluation"] == "validating"
+    failed = collector.collect_sample(enabled)
+    assert "tasks" not in failed and "evaluation" not in failed
+    assert failed["gpu_count"] == 1
+    assert failed["collector_errors"]["tasks"] == "probe unavailable"
+
+
+@pytest.mark.parametrize("gpu_ids, expected_pids, evaluate", [
+    ([0], ["123"], False), ([1], ["456"], True), ([2], [], False), ([], ["123", "456"], True),
+])
+def test_task_and_evaluation_probes_respect_gpu_selection(monkeypatch, gpu_ids, expected_pids, evaluate) -> None:
+    from unittest.mock import Mock
+
+    from monitor import task_probe
+    from monitor.config import TrainingProbeConfig
+
+    collector = StubCollector([
+        "0, GPU-0, 80, 1000, 200, 60\n1, GPU-1, 10, 2000, 180, 65\n",
+        "GPU-0, 123\nGPU-1, 456\n",
+    ])
+    config = MonitorConfig(gpu_ids=gpu_ids, training=TrainingProbeConfig(collect_tasks=True))
+    # Preserve the real probe logic but supply a synthetic Linux process table.
+    processes = [Path("/proc/123"), Path("/proc/456")]
+    cmdline = Mock(side_effect=lambda path: f"python\0train_{path.parent.name}.py\0")
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "exists", lambda _: True)
+        patch.setattr(Path, "glob", lambda *_: processes)
+        patch.setattr(Path, "readlink", lambda _: Path("/data"))
+        patch.setattr(task_probe, "read", cmdline)
+        patch.setattr(task_probe, "process_started_at", lambda _: None)
+        patch.setattr(task_probe, "lap15_activity", lambda proc, *_: ("nih", "推理中") if proc.name == "456" else None)
+        sample = collector.collect_sample(config)
+    assert [call.args[0].parent.name for call in cmdline.call_args_list] == expected_pids
+    assert [pid for task in sample["tasks"] for pid in task["pids"]] == expected_pids
+    assert sample["evaluation"] == ("NIH 推理中" if evaluate else "")
 
 
 def test_collect_sample_treats_bracketed_na_as_unavailable() -> None:
@@ -142,6 +272,18 @@ def test_collect_sample_uses_dcgm_when_available() -> None:
     assert "dcgm=Health: Warning" in sample["gpus"][0]["device_error"]
 
 
+@pytest.mark.parametrize(("model", "profile"), [
+    ("NVIDIA RTX PRO 6000 Blackwell", "generic_nvidia"),
+    ("NVIDIA GB100", "generic_nvidia"),
+    ("NVIDIA GB10", "dgx_spark"),
+])
+def test_platform_probe_distinguishes_discrete_blackwell_from_spark(model, profile, monkeypatch, tmp_path: Path) -> None:
+    collector = GPUCollector(dgx_dashboard_path=tmp_path / "dashboard", os_release_path=tmp_path / "os-release")
+    monkeypatch.setattr(collector, "query_gpu_inventory", lambda timeout: [{"index": 0, "raw": model}])
+    monkeypatch.setattr(collector, "query_driver_version", lambda timeout: "580")
+    assert collector.detect_platform(PlatformConfig(), 1)["profile"] == profile
+
+
 def test_collect_sample_falls_back_when_dcgm_fails() -> None:
     collector = DgxStubCollector(dcgm_error=RuntimeError("dcgm failed"))
     sample = collector.collect_sample(type("cfg", (), {"command_timeout_seconds": 8, "gpu_ids": []})(), PlatformConfig(profile="auto"))
@@ -218,8 +360,8 @@ class CountingCollector(GPUCollector):
             return "GPU 0: NVIDIA Test (UUID: GPU-0)\n"
         if args == ["--query-gpu=driver_version", "--format=csv,noheader"]:
             return "580.1\n"
-        if args == ["--query-gpu=index,uuid,utilization.gpu,memory.used,power.draw,temperature.gpu", "--format=csv,noheader,nounits"]:
-            return "0, GPU-0, 80, 1000, 200, 60\n"
+        if args == [GPU_QUERY, "--format=csv,noheader,nounits"]:
+            return "0, GPU-0, 80, 1000, 200, 60, 24576, 300, 41\n"
         if args == ["--query-compute-apps=gpu_uuid,pid", "--format=csv,noheader,nounits"]:
             return ""
         return ""
@@ -248,8 +390,12 @@ def test_collect_sample_calls_main_gpu_query_once_and_caches_inventory_driver() 
     first = collector.collect_sample(cfg, PlatformConfig(profile="auto"))
     second = collector.collect_sample(cfg, PlatformConfig(profile="auto"))
 
-    main_query = ("--query-gpu=index,uuid,utilization.gpu,memory.used,power.draw,temperature.gpu", "--format=csv,noheader,nounits")
+    main_query = (GPU_QUERY, "--format=csv,noheader,nounits")
     assert first["gpu_count"] == 1
+    assert first["gpus"][0]["name"] == "NVIDIA Test"
+    assert first["gpus"][0]["memory_total_mb"] == 24576
+    assert first["gpus"][0]["power_limit_w"] == 300
+    assert first["gpus"][0]["fan_speed_percent"] == 41
     assert second["gpu_count"] == 1
     assert collector.calls.count(main_query) == 2
     assert collector.calls.count(("-L",)) == 1
@@ -281,6 +427,7 @@ def test_compute_apps_failure_is_local_collector_error() -> None:
 
     assert sample["gpu_count"] == 1
     assert sample["collector_errors"]["compute_apps"] == "compute query failed"
+    assert sample["training"]["status"] == "UNKNOWN"
 
 
 def test_config_accepts_nvml_in_telemetry_order(tmp_path: Path) -> None:
@@ -317,6 +464,8 @@ def test_query_nvml_stats_uses_optional_pynvml(monkeypatch) -> None:
     fake.nvmlDeviceGetUtilizationRates = lambda handle: types.SimpleNamespace(gpu=77)
     fake.nvmlDeviceGetMemoryInfo = lambda handle: types.SimpleNamespace(used=1024 * 1024 * 512, total=1024 * 1024 * 2048)
     fake.nvmlDeviceGetPowerUsage = lambda handle: 123000
+    fake.nvmlDeviceGetPowerManagementLimit = lambda handle: 450000
+    fake.nvmlDeviceGetFanSpeed = lambda handle: 47
     fake.nvmlDeviceGetTemperature = lambda handle, sensor: 66
     monkeypatch.setitem(sys.modules, "pynvml", fake)
 
@@ -327,6 +476,8 @@ def test_query_nvml_stats_uses_optional_pynvml(monkeypatch) -> None:
     assert stats[0].utilization_gpu == 77
     assert stats[0].memory_total_mb == 2048.0
     assert stats[0].power_draw_w == 123.0
+    assert stats[0].power_limit_w == 450.0
+    assert stats[0].fan_speed_percent == 47.0
 
 def test_collect_sample_uses_nvml_then_skips_nvidia_smi_main_query(monkeypatch) -> None:
     import sys
@@ -350,9 +501,11 @@ def test_collect_sample_uses_nvml_then_skips_nvidia_smi_main_query(monkeypatch) 
 
     sample = collector.collect_sample(cfg, PlatformConfig(profile="auto", telemetry_order=["nvml", "nvidia_smi"]))
 
-    main_query = ("--query-gpu=index,uuid,utilization.gpu,memory.used,power.draw,temperature.gpu", "--format=csv,noheader,nounits")
+    main_query = (GPU_QUERY, "--format=csv,noheader,nounits")
     assert sample["platform_summary"]["telemetry_source_active"] == "nvml"
     assert sample["gpus"][0]["memory_total_mb"] == 8.0
+    assert sample["gpus"][0]["power_limit_w"] is None
+    assert sample["gpus"][0]["fan_speed_percent"] is None
     assert collector.calls.count(main_query) == 0
 
 

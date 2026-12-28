@@ -15,10 +15,13 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install -U pip
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements.txt -r controller/requirements.txt -r integrations/wecom_bridge/requirements.txt
       - name: Compile Python
-        run: python -m py_compile monitor/*.py tests/*.py
+        run: python -m py_compile monitor/*.py controller/*.py tests/*.py
       - name: Run tests
+        run: python -m pytest tests controller -q
+      - name: Test WeCom Bridge
+        working-directory: integrations/wecom_bridge
         run: python -m pytest tests -q
       - name: Validate deploy examples
         run: |

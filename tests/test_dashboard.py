@@ -25,11 +25,24 @@ def test_dashboard_write_requires_bearer_token(tmp_path: Path) -> None:
     client = app.test_client()
     response = client.post("/api/notify", json={"enabled": True})
     assert response.status_code == 401
+    assert response.headers["WWW-Authenticate"] == "Bearer"
+    assert response.get_json() == {"ok": False, "error": "unauthorized"}
     ok = client.post("/api/notify", json={"enabled": True}, headers={"Authorization": "Bearer secret-token"})
     assert ok.status_code == 200
 
 
-def test_dashboard_read_can_be_open_by_default(tmp_path: Path) -> None:
+def test_dashboard_rejects_malformed_bearer_headers(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, require_auth_for_read=True)
+    runtime = MonitorRuntimeService(config_path)
+    client = create_app(runtime).test_client()
+
+    for header in ["Basic secret-token", "Bearer", "Bearer  secret-token", "Bearer secret-token extra"]:
+        response = client.get("/api/health", headers={"Authorization": header})
+        assert response.status_code == 401
+        assert response.get_json() == {"ok": False, "error": "unauthorized"}
+
+
     config_path = tmp_path / "config.yaml"
     _write_config(config_path, require_auth_for_read=False)
     runtime = MonitorRuntimeService(config_path)
@@ -40,7 +53,17 @@ def test_dashboard_read_can_be_open_by_default(tmp_path: Path) -> None:
 
 
 
-def test_dashboard_index_contains_instance_name_placeholder(tmp_path: Path) -> None:
+def test_dashboard_status_exposes_training_summary(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path)
+    runtime = MonitorRuntimeService(config_path)
+    runtime.latest_sample["training"] = {"status": "RUNNING", "active": True, "source": "process"}
+
+    payload = create_app(runtime).test_client().get("/api/status").get_json()
+
+    assert payload["training"]["status"] == "RUNNING"
+
+
     config_path = tmp_path / "config.yaml"
     _write_config(config_path)
     runtime = MonitorRuntimeService(config_path)
