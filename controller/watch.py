@@ -17,7 +17,8 @@ STATE = DATA/'state.json'
 lock=threading.RLock()
 wake=threading.Event()
 stop=threading.Event()
-state=dict(nodes={},events=[],pending=[],updated=0,delivery='',error='',plans=[],outbox=[],reportStatus='')
+state=dict(nodes={},events=[],pending=[],updated=0,delivery='',delivery_log=[],manual_off={},error='',plans=[],outbox=[],reportStatus='')
+OUTAGE_REMIND_SECONDS=3600
 phone_status = dict(message='本机只读预览，未自动发布', link='')
 
 
@@ -33,8 +34,8 @@ def atomic(path,data):
 def save():
     atomic(STATE,json.dumps(state,ensure_ascii=False,allow_nan=False).encode())
 
-def sample(h):
-    return sources.sample(TARGETS[h])
+def sample(h, manual_off=False):
+    return sources.sample(TARGETS[h], manual_off=manual_off) if manual_off else sources.sample(TARGETS[h])
 
 
 def event(msg, *, deliver=True):
@@ -208,6 +209,21 @@ def track(t, stat, now, boot):
     forecast(t,now,rate)
     return stat
 
+def format_gap(seconds):
+    mins=max(1,round(seconds/60))
+    h,m=divmod(mins,60)
+    return (f'{h}时{m:02d}分' if h else f'{m}分')
+
+
+def record_delivery(kind,count,body,err):
+    first=next((x.strip() for x in body.splitlines() if x.strip()),'')
+    entry=dict(at=int(time.time()),kind=kind,count=count,ok=not err,
+               status=err or '成功',preview=first[:100])
+    log=state.setdefault('delivery_log',[])
+    log.insert(0,entry)
+    del log[50:]
+
+
 def update(h,v):
     prev=state['nodes'].get(h,{})
     old=prev.get('alerts',{})
@@ -218,11 +234,21 @@ def update(h,v):
     now=v.get('seen') or int(time.time())
     task_stats=dict(prev.get('task_stats',{}))
     confirmed=set()
+    manual_map=state.setdefault('manual_off',{})
+    manual=manual_map.get(h)
     if 'error' in v:
-        v={**prev,**v}
-        flags['offline']='监控连接中断，请检查映射或主机'
-        flags.update({k:a for k,a in old.items() if k!='offline'})
+        if manual:
+            v={**prev,**v,'manual_off':True,'error':'人工关机'}
+            old={k:a for k,a in old.items() if k!='offline'}
+        else:
+            v={**prev,**v,'manual_off':False}
+            flags['offline']='监控连接中断，请检查映射或主机'
+            flags.update({k:a for k,a in old.items() if k!='offline'})
     else:
+        v['manual_off']=False
+        if manual:
+            manual_map.pop(h,None)
+            event(h+' 已重新上线（自动解除人工关机）')
         if v.get('source') == 'SSH 回退':
             v['agent_notifies'] = prev.get('agent_notifies', False)
         if prev.get('boot') and v.get('boot') and prev['boot']!=v['boot']: event(h+' 检测到重启')
@@ -247,6 +273,9 @@ def update(h,v):
                     recovered[key]=f'{label} 已降至 {temp}°C，连续 3 次 ≤82°C'
                 else:
                     flags[key]=f'{label} 高温未解除，当前 {temp}°C，恢复计数 {cool.get(key,0)}/3'
+        for fs in v.get('fan_services') or []:
+            if fs.get('expected') and fs.get('state')!='active':
+                flags['fan:'+fs['unit']]=f"风扇服务失效（{fs['unit']}: {fs.get('state','unknown')}）"
         remote = v.get('agent_alert')
         if v.get('disk') is not None and v['disk']>=95: flags['disk']='主目录磁盘使用率 ≥95%'
         if v.get('ram') is not None and v['ram']>=95: flags['ram']='内存使用率 ≥95%'
@@ -278,12 +307,31 @@ def update(h,v):
             flags['agent:'+remote] = 'Monitor · '+remote
         if v.get('source') == 'SSH 回退':
             flags.update({k:a for k,a in old.items() if k.startswith('agent:')})
+        if 'offline' in old:
+            since=prev.get('outage_since') or prev.get('seen')
+            if since and now>since:
+                s0=time.strftime('%m-%d %H:%M',time.localtime(since))
+                s1=time.strftime('%H:%M',time.localtime(now))
+                recovered['offline']=f'监控连接中断（缺测约 {format_gap(now-since)}，{s0}–{s1}）'
     count={k:counts.get(k,0)+1 for k in flags}
     active={k:a for k,a in flags.items() if k in old or k in confirmed or count[k]>=(1 if k.startswith(('hot', 'agent:')) else 10 if k=='idle' else 2)}
     for k in active.keys()-old.keys():
         event(h+' '+active[k], deliver=controller_owns(v,k))
     for k in old.keys()-active.keys():
         event(h+' 已解除 · '+recovered.get(k,old[k]), deliver=controller_owns(prev,k))
+    outage_since=prev.get('outage_since')
+    outage_reminded=prev.get('outage_reminded_at')
+    if 'offline' in active:
+        if not outage_since:
+            outage_since=prev.get('seen') or now
+        if 'offline' not in old or not outage_reminded:
+            outage_reminded=now
+        elif now-outage_reminded>=OUTAGE_REMIND_SECONDS:
+            event(f'{h} 监控持续断联（已中断 {format_gap(now-outage_since)}）')
+            outage_reminded=now
+    else:
+        outage_since=None
+        outage_reminded=None
     history=prev.get('history',[])
     if not v.get('error'):
         peaks = [max((g[i] for g in v['gpus'] if g[i] is not None), default=None) for i in (2,3)]
@@ -293,7 +341,8 @@ def update(h,v):
             stat['present']=False
             stat['last_seen_at']=now
     task_stats={k:s for k,s in task_stats.items() if s.get('present') or now-s.get('last_seen_at',0)<=86400}
-    state['nodes'][h]=dict(v,alerts=active,counts=count,history=history,task_stats=task_stats,cool=cool)
+    state['nodes'][h]=dict(v,alerts=active,counts=count,history=history,task_stats=task_stats,cool=cool,
+                           outage_since=outage_since,outage_reminded_at=outage_reminded)
 
 def keytext(raw):
     raw=raw.strip()
@@ -351,50 +400,69 @@ def append_eta_history(nodes, updated):
         logging.exception('ETA history append failed')
 
 def snapshot_nodes(nodes, now):
-    return {h:dict(n,error='数据过期',stale=True) if n.get('seen') and now-n['seen']>180
-            else n for h,n in nodes.items()}
+    out={}
+    for h,n in nodes.items():
+        if n.get('manual_off'):
+            out[h]=dict(n,manual_off=True,stale=False,error='人工关机')
+        elif n.get('seen') and now-n['seen']>180:
+            out[h]=dict(n,error='数据过期',stale=True)
+        else:
+            out[h]=n
+    return out
 
-def dispatch(host):
+def dispatch(host, manual_off=False):
     result=Future()
     def probe():
-        try: result.set_result(sample(host))
+        try: result.set_result(sample(host, manual_off=manual_off) if manual_off else sample(host))
         except Exception: result.set_result(dict(error='采样异常'))
     threading.Thread(target=probe,daemon=True,name='ssh-'+host).start()
     return result
 
 class Sampler:
-    def __init__(self,hosts):
+    def __init__(self,hosts,max_running=2,is_manual_off=None,run_timeout=30):
         self.due=dict.fromkeys(hosts,0)
         self.running={}
         self.failures=dict.fromkeys(hosts,0)
         self.last={}
         self.next_start=0
+        self.max_running=max_running
+        self.is_manual_off=is_manual_off or (lambda h: False)
+        self.run_timeout=run_timeout
 
     def tick(self,now,refresh=False):
         results={}
         for h,(started,f) in list(self.running.items()):
-            if not f.done() and now-started<30: continue
+            timeout=15 if self.is_manual_off(h) else self.run_timeout
+            if not f.done() and now-started<timeout: continue
             del self.running[h]
             result=f.result() if f.done() else dict(error='采集超时')
             results[h]=result
             self.failures[h]=self.failures[h]+1 if result.get('error') else 0
-            delay=(60,60,120,180)[min(3,self.failures[h])]
+            if self.is_manual_off(h) and result.get('error'):
+                delay=300
+            else:
+                delay=(60,60,120,180)[min(3,self.failures[h])]
             self.due[h]=started+delay
         for h in self.due:
             if h in self.running: continue
             age=now-self.last.get(h,now)
-            if age>=180 or (refresh and age>=20):
+            limit=300 if self.is_manual_off(h) else 180
+            if age>=limit or (refresh and age>=20):
                 self.due[h]=min(now,self.due[h])
         ready=[h for h,due in self.due.items() if due<=now and h not in self.running]
-        if ready and now>=self.next_start and len(self.running)<2:
-            h=min(ready,key=self.due.get)
-            self.running[h]=(now,dispatch(h))
+        if ready and now>=self.next_start and len(self.running)<self.max_running:
+            h=min(ready,key=lambda x:(1 if self.is_manual_off(x) else 0, self.due[x]))
+            manual=self.is_manual_off(h)
+            self.running[h]=(now,dispatch(h,manual) if manual else dispatch(h))
             self.last[h]=now
             self.next_start=now+1
         return results
 
 def collect_loop(cancel, heartbeat):
-    sampler=Sampler(HOSTS)
+    def is_manual(h):
+        with lock:
+            return h in state.get('manual_off',{})
+    sampler=Sampler(HOSTS,max_running=3,is_manual_off=is_manual,run_timeout=52)
     while not stop.is_set() and not cancel.is_set():
         now=time.monotonic()
         fresh={}
@@ -430,16 +498,32 @@ def watchdog():
                 break
         cancel.set()
 
+def _is_link_alert(line):
+    return ('监控连接中断' in line) or ('监控持续断联（' in line)
+
 def compact_alerts(lines):
     other=[]
     groups={}
     for line in lines:
-        if line.endswith('监控连接中断，请检查映射或主机'):
-            groups.setdefault('恢复' if '已解除' in line else '中断',[]).append(line)
+        if '已解除 · 监控连接中断' in line:
+            groups.setdefault('恢复',[]).append(line)
+        elif line.endswith('监控连接中断，请检查映射或主机'):
+            groups.setdefault('中断',[]).append(line)
+        elif '监控持续断联（' in line:
+            groups.setdefault('持续断联',[]).append(line)
         else: other.append(line)
     for kind,items in groups.items():
         if len(items)<2: other.extend(items)
-        else: other.append('监控连接'+kind+' · '+'、'.join(dict.fromkeys(x.split()[2] for x in items)))
+        else:
+            hosts='、'.join(dict.fromkeys(x.split()[2] for x in items))
+            if kind=='持续断联':
+                tail=items[-1].partition('监控持续断联')[2]
+                other.append(f'监控持续断联 · {hosts}{tail}')
+            elif kind=='恢复':
+                tail=items[-1].partition('监控连接中断')[2]
+                other.append(f'监控连接恢复 · {hosts}{tail if tail.startswith("（") else ""}')
+            else:
+                other.append('监控连接'+kind+' · '+hosts)
     return '\n'.join(other)
 
 def poll():
@@ -456,9 +540,9 @@ def poll():
                         state['outbox']=state['outbox'][-36:]
                     save()
                     batch=state['pending'][:5]
-                    if batch and all(x.endswith('监控连接中断，请检查映射或主机') for x in batch):
-                        for line in state['pending'][5:22]:
-                            if not line.endswith('监控连接中断，请检查映射或主机'): break
+                    if batch and all(_is_link_alert(x) for x in batch):
+                        for line in state['pending'][5:24]:
+                            if not _is_link_alert(line): break
                             batch.append(line)
                     pages=state['outbox'][:6]
                     encrypted=KEY.read_bytes() if (batch or pages) and enabled() else None
@@ -466,10 +550,12 @@ def poll():
                     import win32crypt
                     key=win32crypt.CryptUnprotectData(encrypted,None,None,None,1)[1].decode()
                 if encrypted and batch:
-                    err=push(key,compact_alerts(batch))
+                    body=compact_alerts(batch)
+                    err=push(key,body)
                     with lock:
                         if enabled() and KEY.read_bytes()==encrypted:
                             state['delivery']=err or '最近推送成功 '+time.strftime('%H:%M')
+                            record_delivery('alert',len(batch),body,err)
                             if not err: state['pending']=state['pending'][len(batch):]
                             save()
                 if encrypted:
@@ -480,6 +566,7 @@ def poll():
                         with lock:
                             if state['outbox'][:1]!=[page]: break
                             state['reportStatus']=time.strftime('%m-%d %H:%M ')+(err or '状态报告已发送')
+                            record_delivery('report',1,page,err)
                             if not err: state['outbox'].pop(0)
                             save()
                         if err: break
@@ -504,7 +591,7 @@ class Web(BaseHTTPRequestHandler):
         if self.path=='/': return self.reply((ROOT/'index.html').read_bytes(),True)
         if self.path not in ('/api','/mobile'): return self.send_error(404)
         with lock:
-            payload={k:state[k] for k in ('nodes','updated','events','delivery','error','plans','reportStatus')}
+            payload={k:state.get(k) for k in ('nodes','updated','events','delivery','delivery_log','manual_off','error','plans','reportStatus')}
             data=json.loads(json.dumps(payload))
             data['nodes']=snapshot_nodes(data['nodes'],time.time())
             data['phone']=phone_status.copy()
@@ -578,6 +665,34 @@ class Web(BaseHTTPRequestHandler):
                     state.update(delivery='',pending=[],outbox=[],reportStatus='')
                     save()
                 return self.reply(dict(msg='已解除绑定'))
+            if self.path=='/manual_off':
+                host=obj.get('host')
+                if host not in HOSTS: return self.reply(dict(msg='无效主机'))
+                off=bool(obj.get('off'))
+                reason=str(obj.get('reason') or '').strip()[:80]
+                with lock:
+                    manual_map=state.setdefault('manual_off',{})
+                    node=state['nodes'].get(host)
+                    if off:
+                        manual_map[host]=dict(at=int(time.time()),reason=reason or '人工关机')
+                        if node:
+                            node['manual_off']=True
+                            node.get('alerts',{}).pop('offline',None)
+                            node.get('counts',{}).pop('offline',None)
+                            node['outage_since']=None
+                            node['outage_reminded_at']=None
+                            if node.get('error') or not node.get('seen'):
+                                node['error']='人工关机'
+                        line=time.strftime('%m-%d %H:%M ')+host+' 已标记人工关机'+(f'（{reason}）' if reason else '')
+                    else:
+                        manual_map.pop(host,None)
+                        if node:
+                            node['manual_off']=False
+                        line=time.strftime('%m-%d %H:%M ')+host+' 已取消人工关机标记'
+                    state['events']=[line]+state['events'][:149]
+                    save()
+                wake.set()
+                return self.reply(dict(msg='已更新',ok=True))
             if self.path=='/refresh': wake.set()
             elif self.path=='/stop': stop.set(); wake.set(); threading.Thread(target=self.server.shutdown).start()
             else: return self.send_error(404)

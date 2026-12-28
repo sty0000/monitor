@@ -40,6 +40,25 @@ def stamp(t):
     return time.strftime('%m/%d %H:%M', time.localtime(t)) if t else '—'
 
 
+def fmt_size(gb):
+    if type(gb) not in (int, float) or not math.isfinite(gb):
+        return '—'
+    return f'{gb/1024:.2f} TiB' if gb >= 1024 else f'{gb:.1f} GiB'
+
+
+def disk_row(d):
+    title = f"{d.get('mount', '?')} ({d.get('kind', 'Disk')})"
+    if d.get('model'):
+        title += ' · ' + d['model']
+    pct = d.get('pct')
+    pct_text = f'{pct:g}%' if type(pct) in (int, float) and math.isfinite(pct) else '—'
+    pct_style = ' style="color:orange"' if type(pct) in (int, float) and pct >= 90 else ''
+    return (f'<footer class="gpu"><div><span>{escape(title)}</span>'
+            f'<span{pct_style}>{pct_text}</span></div>'
+            f'<div><span>已用 {fmt_size(d.get("used_gb"))}</span>'
+            f'<span class="limit">可用 {fmt_size(d.get("avail_gb"))}</span></div></footer>')
+
+
 def gpu_row(gpu):
     def metric(index, suffix):
         value = gpu[index] if index < len(gpu) else None
@@ -79,23 +98,28 @@ def busy(node):
 def card(name, node):
     title = escape(name.removeprefix('Server'))
     tasks = node.get('tasks', [])
+    manual = bool(node.get('manual_off'))
     offline = node.get('error') or node.get('stale') or not node.get('seen')
     problem = {'SUSPECTED_STALLED': '疑似停滞', 'FAILED': '训练失败'}.get(str(node.get('training_status')))
-    if offline:
+    if manual:
+        status = '人工关机'
+    elif offline:
         status = '数据过期' if node.get('stale') else '离线'
     elif problem or node.get('alerts'):
         status = problem or '告警'
     else:
         status = '运行中' if busy(node) else '空闲'
-    color = 'orange' if offline or problem or node.get('alerts') else '#62dfbe'
+    color = '#98a9b5' if manual else 'orange' if offline or problem or node.get('alerts') else '#62dfbe'
     parts = [f'<article><strong style="color:{color}">{status}</strong><b data-host="{escape(name)}">{title}</b>']
-    meta = [node.get('source'), node.get('training_status') if not offline else None]
+    meta = [node.get('source'), node.get('training_status') if not offline and not manual else None]
     if any(meta):
         parts.append('<footer>' + ' · '.join(escape(str(item)) for item in meta if item) + '</footer>')
-    if node.get('degraded'):
+    if node.get('degraded') and not manual:
         parts.append('<p style="color:#ffd18a">' + escape(str(node['degraded'])) + '</p>')
-    if offline:
+    if manual or offline:
         return ''.join(parts) + f'<footer>上次在线 {stamp(node.get("seen"))}</footer></article>'
+    if node.get('alerts'):
+        parts.append('<p style="color:orange">' + escape(' / '.join(node['alerts'].values())) + '</p>')
     if node.get('evaluation'):
         parts.append('<p>' + escape(node['evaluation']) + '</p>')
     for task in tasks:
@@ -112,19 +136,40 @@ def card(name, node):
         if type(step) in (int, float) and type(target) in (int, float) and target > 0:
             parts.append(f'<progress value="{step}" max="{target}"></progress>'
                          f'<strong>{step/target:.1%}</strong>{step:,} / {target:,}')
+        prefix = '本组' if task.get('queue_tag') else ''
         wall = task.get('wall_eta_seconds') if fresh and not task.get('eta_incomplete') else None
         parts.append(f'<p>计算 ETA　{duration(task.get("compute_eta_seconds") if fresh else None)}<br>'
-                     f'墙钟 ETA　{duration(wall)}</p>')
+                     f'{prefix}墙钟 ETA　{duration(wall)}</p>')
         if wall is not None and task.get('sample_at'):
-            parts.append('预计完成　' + stamp(task['sample_at'] + wall))
+            parts.append(prefix + '预计完成　' + stamp(task['sample_at'] + wall))
     for gpu in node.get('gpus', []):
         parts.append(gpu_row(gpu))
+    for d in node.get('disks') or []:
+        parts.append(disk_row(d))
     return ''.join(parts) + '</article>'
+
+
+def phone_queues(nodes):
+    """Only the queue fields needed for rendering, never full node or task records."""
+    views = []
+    for name, node in nodes:
+        queue = node.get('queue')
+        if not queue:
+            continue
+        jobs = [{key: job.get(key) for key in ('tag', 'done', 'updates', 'validations')}
+                for job in queue.get('jobs', [])]
+        keys = ('queue_tag', 'sample_at', 'step', 'target', 'timing_stale', 'stopped',
+                'pending_overhead', 'wall_eta_seconds', 'seconds_per_update', 'validation_avg_seconds')
+        tasks = [dict({key: task.get(key) for key in keys}, eta_incomplete=bool(task.get('eta_incomplete')))
+                 for task in node.get('tasks', []) if task.get('queue_tag')]
+        views.append(dict(h=name, seen=node.get('seen'), error=bool(node.get('error') or node.get('stale')),
+                          queue=dict(jobs=jobs, launcher=bool(queue.get('launcher'))), tasks=tasks))
+    return escape(json.dumps(views, separators=(',', ':'), allow_nan=False))
 
 
 def render(data):
     nodes = [(h, data['nodes'].get(h, {})) for h in data['hosts']]
-    online = [n for _, n in nodes if n.get('seen') and not n.get('error') and not n.get('stale')]
+    online = [n for _, n in nodes if n.get('seen') and not n.get('error') and not n.get('stale') and not n.get('manual_off')]
     running = sum(busy(n) for n in online)
     age = time.time() - data['updated']
     return """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
@@ -145,9 +190,10 @@ b{font-size:19px}h2{margin:0}.title{display:flex;align-items:center;justify-cont
         + f'在线 {len(online)}/{len(nodes)}　有任务 {running} 台'
         f'<footer>电脑时间 {stamp(data["updated"])} · 每分钟刷新</footer>'
         + ('<b style="color:orange">数据已超过 3 分钟未更新</b>' if age > 180 else '')
+        + f'<div id="queueSummary" hidden data-queues="{phone_queues(nodes)}"></div>'
         + '<div id="grid" data-phone="true">'
         + ''.join(card(h, n) for h, n in sorted(nodes, key=lambda pair:
-                  2 if pair[1].get('error') else 0 if busy(pair[1]) else 1))
+                  3 if pair[1].get('manual_off') else 2 if pair[1].get('error') else 0 if busy(pair[1]) else 1))
         + '</div>' + ORDER_WIDGET
         + '</body></html>')
 

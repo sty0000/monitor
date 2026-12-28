@@ -1,15 +1,24 @@
 <!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ClusterWatch · 算力监控</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#101519;color:#eef4f6;font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1480px;padding:26px 4vw;margin:auto}header,nav,.row,section{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,section{justify-content:space-between}h1{font-size:23px;letter-spacing:-.6px}h1:before{content:"▥";color:#64e9c4;margin-right:10px}small,.muted{color:#98a9b5;font-size:12px}button,input{font:inherit;border:1px solid #37454f;border-radius:8px;background:#1a232a;color:inherit;padding:8px 14px;cursor:pointer}button:hover,button.on{border-color:#59d8b7;color:#6ce3c6}.primary{background:#71e3c6;color:#0b3029;font-weight:700}.primary:hover{color:#000}input{cursor:text;max-width:100%;width:100%;margin:10px 0}section{margin:16px 0 24px;border-block:1px solid #30404c;padding:18px 0}section div{flex:1;min-width:118px}strong{display:block;font:600 29px/1.35 ui-monospace,Consolas,monospace}nav{margin:18px 0}nav button{font-size:13px;padding:6px 14px}#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(365px,100%),1fr));gap:15px}article,dialog,details{border:1px solid #303c45;border-radius:13px;background:#192127;color:inherit;padding:18px;min-width:0}article.warn{border-color:#a85842}article header{font-size:16px;font-weight:650}em{font-style:normal;font-size:12px;border-radius:18px;padding:3px 10px;background:#26343c;color:#adbfcc}.good{color:#70e7c2}.bad,#banner{color:#ffa389}.gpu{margin:12px 0}.gpu div{display:flex;gap:9px;align-items:center;font:13px Consolas,monospace}.bar{height:6px;background:#33414a;border-radius:5px;flex:1;overflow:hidden}.bar i{display:block;background:#6bdabb;height:100%}.task{background:#11191e;padding:11px 13px;border-radius:8px;overflow-wrap:anywhere;margin:12px 0;color:#d6e8f7}.taskline{margin:8px 0}.taskmeta{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;color:#b4c6d0;font:12px ui-monospace,Consolas,monospace}.taskprogress{height:7px;background:#33414a;border-radius:6px;overflow:hidden;margin:5px 0}.taskprogress i{display:block;height:100%;background:#6bdabb}.eta{color:#ffd18a}svg{width:100%;height:42px;display:block;margin:7px 0;background:repeating-linear-gradient(#27333b 0 1px,transparent 1px 20px)}details{margin:16px 0}summary{cursor:pointer}dialog{width:min(94%,490px);padding:26px}dialog::backdrop{background:#060b10c9}#events{max-height:300px;overflow:auto;white-space:pre-wrap;line-height:2}#banner:not(:empty){background:#352824;padding:10px 15px;border-radius:8px}#status{margin-left:auto}footer{color:#91a3b1;margin:18px 0;font-size:12px}p{overflow-wrap:anywhere}button:disabled{opacity:.5}
+*{box-sizing:border-box}body{margin:0;background:#101519;color:#eef4f6;font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1480px;padding:26px 4vw;margin:auto}header,nav,.row,section{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header,section{justify-content:space-between}h1{font-size:23px;letter-spacing:-.6px}h1:before{content:"▥";color:#64e9c4;margin-right:10px}small,.muted{color:#98a9b5;font-size:12px}button,input{font:inherit;border:1px solid #37454f;border-radius:8px;background:#1a232a;color:inherit;padding:8px 14px;cursor:pointer}button:hover,button.on{border-color:#59d8b7;color:#6ce3c6}.primary{background:#71e3c6;color:#0b3029;font-weight:700}.primary:hover{color:#000}input{cursor:text;max-width:100%;width:100%;margin:10px 0}section{margin:16px 0 24px;border-block:1px solid #30404c;padding:18px 0}section div{flex:1;min-width:118px}strong{display:block;font:600 29px/1.35 ui-monospace,Consolas,monospace}nav{margin:18px 0}nav button{font-size:13px;padding:6px 14px}#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(365px,100%),1fr));gap:15px}article,dialog,details{border:1px solid #303c45;border-radius:13px;background:#192127;color:inherit;padding:18px;min-width:0}article.warn{border-color:#a85842}article header{font-size:16px;font-weight:650}em{font-style:normal;font-size:12px;border-radius:18px;padding:3px 10px;background:#26343c;color:#adbfcc}.good{color:#70e7c2}.bad,#banner{color:#ffa389}.gpu{margin:12px 0}.gpu div{display:flex;gap:9px;align-items:center;font:13px Consolas,monospace}.bar{height:6px;background:#33414a;border-radius:5px;flex:1;overflow:hidden}.bar i{display:block;background:#6bdabb;height:100%}.task{background:#11191e;padding:11px 13px;border-radius:8px;overflow-wrap:anywhere;margin:12px 0;color:#d6e8f7}.taskline{margin:8px 0}.taskmeta{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;color:#b4c6d0;font:12px ui-monospace,Consolas,monospace}.taskprogress{height:7px;background:#33414a;border-radius:6px;overflow:hidden;margin:5px 0}.taskprogress i{display:block;height:100%;background:#6bdabb}.eta{color:#ffd18a}svg{width:100%;height:42px;display:block;margin:7px 0;background:repeating-linear-gradient(#27333b 0 1px,transparent 1px 20px)}details{margin:16px 0}summary{cursor:pointer}dialog{width:min(94%,490px);padding:26px}dialog::backdrop{background:#060b10c9}#events,#deliveryLog{max-height:300px;overflow:auto;white-space:pre-wrap;line-height:2}#banner:not(:empty){background:#352824;padding:10px 15px;border-radius:8px}#status{margin-left:auto}footer{color:#91a3b1;margin:18px 0;font-size:12px}p{overflow-wrap:anywhere}button:disabled{opacity:.5}
 .gpu .power{margin-top:4px;flex-wrap:wrap;justify-content:space-between;gap:3px 12px;color:#d6e8f7}
 .power span{white-space:nowrap}.power .limit{color:#acd4f4}
 .source{display:block;margin-top:6px;color:#acd4f4;overflow-wrap:anywhere}
 .degraded{display:block;color:#ffd18a;overflow-wrap:anywhere}
+.disks{margin-top:10px;padding-top:8px;border-top:1px solid #283640;display:flex;flex-direction:column;gap:7px}
+.disk-row{font-size:12px;color:#b8cad6}
+.disk-head,.disk-cap{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
+.disk-head b{color:#eef4f6;font-family:ui-monospace,Consolas,monospace}
+.disk-cap{font-family:ui-monospace,Consolas,monospace;color:#9bb0be;margin-top:2px}
+.disk-bar{height:5px;background:#2e3d47;border-radius:4px;overflow:hidden;margin:3px 0}
+.disk-bar i{display:block;height:100%;background:#6bdabb}
+.disk-bar i.warn{background:#ff986a}
 button:disabled{cursor:not-allowed}
 </style>
 <main><header><h1>ClusterWatch <small> / 算力监控</small></h1><div class="row"><button id="refresh" onclick="data?.demo?refresh():post('/refresh').then(()=>this.textContent='已请求刷新')">刷新</button><button class="primary" disabled id="bot" onclick="dlg.showModal()">绑定企业微信</button></div></header>
-<div class="row"><em id="demo" class="eta" hidden>本机模拟 · 只读</em><a href="/mobile" class="good" target="_blank" rel="noopener noreferrer">手机只读预览</a><small id="phoneState" role="status"></small></div>
+<div class="row"><em id="demo" class="eta" hidden>本机模拟 · 只读</em><a href="/mobile" class="good" target="_blank" rel="noopener noreferrer">手机只读预览</a><small id="phoneState" role="status"></small><a id="phoneLink" class="good" target="_blank" rel="noopener noreferrer" hidden></a></div>
 <div id="banner"></div><section id="summary"></section>
+<div id="queueSummary" hidden></div>
 <nav><button class="on">全部</button><button>有任务</button><button>空闲</button><button>异常</button><button id="orderOpen" aria-haspopup="dialog" disabled>调整顺序</button><small id="status"></small></nav>
 <style>
 select,#plans input{background:#10191f;color:#eee;border:1px solid #42535e;border-radius:6px;padding:7px;width:auto;font:inherit}
@@ -23,7 +32,8 @@ select,#plans input{background:#10191f;color:#eee;border:1px solid #42535e;borde
 <div id="preview"></div></details>
 <div id="grid"></div>
 <details open><summary>事件记录</summary><div id="events"></div></details>
-<footer>每分钟采集一次 · 计算 ETA 按最近 15–30 分钟的纯训练均速估算。墙钟 ETA 另计计划内的验证和保存，按本次运行的历史均值估算，不预测未来停机。验证已含的保存只计一次。<br> 曲线显示最近 120 次有效采样的 <span class="good">最高 GPU 利用率</span> 和 <span class="bad">最高温度</span> · 磁盘为主目录所在分区 · 仅监控，不操作训练</footer>
+<details><summary>企业微信推送记录　<small id="deliveryCount"></small></summary><div id="deliveryLog"></div></details>
+<footer>每分钟采集一次 · 计算 ETA 按最近 15–30 分钟的纯训练均速估算。墙钟 ETA 另计计划内的验证和保存，按本次运行的历史均值估算，不预测未来停机。验证已含的保存只计一次。<br> 曲线显示最近 120 次有效采样的 <span class="good">最高 GPU 利用率</span> 和 <span class="bad">最高温度</span> · 磁盘告警按主目录所在分区 ≥95% 触发，卡片下方展示各挂载盘详情 · 仅监控，不操作训练</footer>
 <button id="stop" disabled onclick="if(confirm('停止本机监控和通知？服务器训练不受影响。'))post('/stop')">停止后台监控</button>
 </main>
 <dialog id="dlg"><header><b>企业微信群机器人</b><button onclick="dlg.close()">关闭</button></header><p>粘贴群机器人的 Webhook 地址或 key。点击下方按钮会向群内发送测试消息，成功后在本机加密保存，并推送当前告警。</p>
@@ -54,6 +64,33 @@ select,#plans input{background:#10191f;color:#eee;border:1px solid #42535e;borde
 #orderReset{margin-right:auto}
 #orderDialog #orderSave{color:#0a3028;background:#70e7c2;font-weight:600}
 html:has(#orderDialog[open]){overflow:hidden}
+#queueSummary,.queueBlock{background:#11232c;border:1px solid #2c4852;border-radius:11px;padding:12px 14px;margin:12px 0;font:14px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums;color:#dfeef4}
+#queueSummary[hidden]{display:none}
+#queueSummary .qline,.queueBlock .qline{display:flex;align-items:baseline;justify-content:space-between;gap:3px 10px;flex-wrap:wrap}
+#queueSummary .qtitle,.queueBlock .qtitle{font-weight:650}
+#queueSummary .qmeta,.queueBlock .qmeta{color:#acbfcb;font-size:12px}
+#queueSummary .qbar{display:flex;gap:4px;margin:10px 0 7px}
+#queueSummary .qbar i{height:6px;border-radius:2px;flex:1;background:#415361}
+#queueSummary .qbar .done{background:#69dcbb}
+#queueSummary .qbar .running{background:#83bdff}
+#queueSummary .qbar .unknown{background:#b98c57}
+#queueSummary details{margin:8px 0 0;padding:6px 0 0;border:none;border-top:1px solid #2d4852;border-radius:0;background:none}
+#queueSummary summary{font-size:13px;cursor:pointer;color:#acd4f4}
+#queueSummary table{width:100%;max-width:650px;font-size:13px;text-align:left;border-collapse:collapse;margin-top:5px}
+#queueSummary td,#queueSummary th{padding:4px 0;border-bottom:1px solid #263e48;font-weight:400}
+#queueSummary th{color:#acbfcb}#queueSummary td:last-child{color:#ffd294}
+#queueSummary td:not(:first-child),#queueSummary th:not(:first-child){text-align:right}
+@media(max-width:420px){#queueSummary table{font-size:12px}}
+#queueSummary .qeta,.queueBlock .qeta{color:#ffd294;font-weight:550}
+.queueBlock{padding:10px 12px;font-size:13px}
+.queueBlock .qjob{display:grid;align-items:center;grid-template-columns:minmax(0,1fr) auto;gap:5px;padding:3px 0;color:#acbfcb}
+.queueBlock .qjob.done span:last-child{color:#69dcbb}
+.queueBlock .qjob.running{color:#91cbff;font-weight:600}
+.queueBlock .qjob.unknown{color:#ffd294}
+.queueBlock .qjobs{padding:5px 0;border-block:1px solid #2b434d;margin:6px 0}
+.queueBlock .qjob span:first-child{font:13px ui-monospace,Consolas,monospace}
+.queueBlock .qline span{white-space:nowrap}
+@media(max-width:420px){#queueSummary,.queueBlock{padding:10px 11px}.queueBlock .qjob span:first-child{font-size:12px}}
 </style>
 <dialog id="orderDialog" aria-labelledby="orderTitle">
 <h3 id="orderTitle">调整节点顺序</h3>
@@ -191,6 +228,152 @@ const nodeOrder=(()=>{
  }
  return {apply}
 })()
+
+// One read-only projection for desktop and phone. Never infer a success from a step or missing PID.
+const zeroQueues=(()=>{
+ const total=15
+ const duration=seconds=>{
+  const minutes=Math.max(1,Math.round(seconds/60)), hours=Math.floor(minutes/60)
+  return (hours>=24?Math.floor(hours/24)+'天 ':'')+(hours%24)+'时'+String(minutes%60).padStart(2,'0')+'分'
+ }
+ const local=new Intl.DateTimeFormat('zh-CN',{timeZone:'Asia/Shanghai',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'})
+ const stamp=at=>local.format(new Date(at*1000))
+ const positive=n=>Number.isFinite(n)&&n>0
+ function project(node,now){
+  const {queue:q,tasks=[]}=node
+  if(node.error||node.stale||!node.seen||now-node.seen>180)return {note:'数据过期或离线'}
+  if(!Array.isArray(q?.jobs)||!q.jobs.length||q.jobs.length>total||q.jobs.some(j=>!/^l[0-9]{4}_s[0-9]{1,6}$/.test(j.tag)))
+   return {note:'清单待核实'}
+  const jobs=q.jobs, remaining=jobs.filter(j=>!j.done)
+  const active=tasks.filter(t=>t.queue_tag)
+  const t=active.length===1?active[0]:null
+  const current=jobs.findIndex(j=>!j.done)
+  if(current<0)return {jobs,complete:true,rows:jobs.map(()=>['done','已完成'])}
+  const match=t&&t.queue_tag===jobs[current].tag
+  const fresh=match&&t.sample_at&&now-t.sample_at<=155&&!t.timing_stale
+  const running=fresh&&!t.stopped&&t.step<t.target&&t.step!=null
+  const status=!match?(active.length?'任务待核对':q.launcher?'切换或验收中':'未检测到进程'):
+   t.stopped?'已暂停':t.timing_stale?'等待日志':!fresh?'待采样':
+   t.step==null?'启动中':t.step>=t.target?(t.pending_overhead==='validation'?'最终验证':'待验收'):
+   (t.pending_overhead==='validation'?'验证中':'进行中')+' '+(100*t.step/t.target).toFixed(1)+'%'
+  const rows=jobs.map((j,i)=>j.done?['done','已完成']:i===current?[running?'running':'unknown',status]:
+   q.launcher?['queued','排队中']:['unknown','待确认'])
+  const result={jobs,rows,current,match}
+  // Current wall ETA includes its own validation and saves. Charge only subsequent jobs in full.
+  if(!running||(Array.isArray(t.eta_incomplete)?t.eta_incomplete.length:t.eta_incomplete)||!positive(t.wall_eta_seconds)||t.target!==jobs[current].updates)return result
+  result.currentFinish=t.sample_at+t.wall_eta_seconds
+  if(!q.launcher||!positive(t.seconds_per_update)||!positive(t.validation_avg_seconds))return result
+  let seconds=t.wall_eta_seconds
+  for(const j of remaining.slice(1)){
+   if(!positive(j.updates)||!positive(j.validations))return result
+   seconds+=j.updates*t.seconds_per_update+j.validations*t.validation_avg_seconds
+  }
+  result.finish=t.sample_at+Math.round(seconds)
+  return result
+ }
+ function add(parent,cls,text){
+  const el=document.createElement('div')
+  el.className=cls
+  if(text!=null)el.textContent=text
+  parent.append(el)
+  return el
+ }
+ function pair(parent,cls,left,right){
+  const line=add(parent,cls)
+  for(const text of [left,right]){
+   const span=document.createElement('span')
+   span.textContent=text
+   line.append(span)
+  }
+  return line
+ }
+ function card(anchor,model,now){
+  const block=document.createElement('div')
+  block.className='queueBlock'
+  const start=anchor.nextElementSibling?.tagName==='SMALL'?anchor.nextElementSibling:anchor
+  start.after(block)
+  if(model.note){add(block,'qmeta','Zero Map 队列 · '+model.note);return}
+  const {jobs,rows,current,match,complete,finish}=model
+  pair(block,'qline qtitle','Zero Map 队列',complete?'全部完成':(match?'当前':'待确认')+'第 '+(current+1)+' / '+jobs.length+' 组')
+  const list=add(block,'qjobs')
+  jobs.forEach((job,i)=>{
+   const label='λ '+(Number(job.tag.slice(1,5))/1000).toFixed(3)+' · '+job.tag.slice(6)
+   pair(list,'qjob '+rows[i][0],label,rows[i][1])
+  })
+  if(complete)return
+  const eta=finish>now?'约 '+duration(finish-now):'待估算'
+  pair(block,'qline qeta','整机队列 ETA',eta)
+  if(finish>now)add(block,'qmeta','预计清空 '+stamp(finish)+' · 北京时间')
+ }
+ function schedule(summary,models,now,expanded){
+  const details=document.createElement('details')
+  details.open=expanded
+  const label=document.createElement('summary')
+  label.textContent='各机排期 · 北京时间'
+  const table=document.createElement('table')
+  const header=table.createTHead().insertRow()
+  for(const title of ['机器','本组完成','队列清空']){
+   const th=document.createElement('th')
+   th.textContent=title
+   header.append(th)
+  }
+  const body=table.createTBody()
+  const when=(m,t)=>m.complete?'已完成':t>now?stamp(t):'—'
+  for(const [host,m] of models){
+   const row=body.insertRow()
+   row.insertCell().textContent=host.replace(/^Server5090DV2-ECC-/,'ECC-').replace(/^Server/,'')
+   row.insertCell().textContent=when(m,m.currentFinish)
+   row.insertCell().textContent=when(m,m.finish)
+  }
+  details.append(label,table)
+  summary.append(details)
+ }
+ function render(nodes){
+  const summary=document.getElementById('queueSummary')
+  const now=Date.now()/1000
+  const queues=nodes.filter(n=>n.queue)
+  const expanded=!!summary.querySelector('details[open]')
+  summary.replaceChildren()
+  summary.hidden=!queues.length
+  if(!queues.length)return
+  const anchors=new Map([...document.querySelectorAll('#grid [data-host]')].map(a=>[a.dataset.host,a]))
+  const counts={done:0,running:0,queued:0},tags=new Set(),models=new Map()
+  let latest=0,known=true
+  for(const node of queues){
+   const model=project(node,now)
+   models.set(node.h,model)
+   if(anchors.has(node.h))card(anchors.get(node.h),model,now)
+   if(!model.complete&&!(model.finish>now))known=false
+   latest=Math.max(latest,model.finish||0)
+   for(const [i,job] of (model.jobs||[]).entries()){
+    if(tags.has(job.tag)){known=false;continue}
+    tags.add(job.tag)
+    const state=model.rows[i][0]
+    if(state in counts)counts[state]++
+   }
+  }
+  const unknown=Math.max(0,total-counts.done-counts.running-counts.queued)
+  const finish=counts.done===total?'全部完成':
+   known&&tags.size===total&&latest?'预计全部完成 '+stamp(latest)+'（北京时间）':'全部完成时间待估算'
+  const line=pair(summary,'qline qtitle','Zero Map · 已完成 '+counts.done+' / '+total+' 组',finish)
+  line.lastChild.className='qeta'
+  const bar=add(summary,'qbar')
+  bar.setAttribute('aria-hidden','true')
+  for(const [cls,count] of Object.entries({...counts,unknown})){
+   for(let i=0;i<count;i++){
+    const mark=document.createElement('i')
+    mark.className=cls
+    bar.append(mark)
+   }
+  }
+  pair(summary,'qline qmeta','进行中 '+counts.running+' · 排队 '+counts.queued+(unknown?' · 其他或待核实 '+unknown:''),
+       '后续按各机当前训练速度和平均验证耗时估算')
+  schedule(summary,models,now,expanded)
+ }
+ return {render,project}
+})()
+const phoneSummary=document.getElementById('queueSummary')
+if(phoneSummary?.dataset.queues)zeroQueues.render(JSON.parse(phoneSummary.dataset.queues))
 </script>
 <!-- END NODE ORDER -->
 <script>
@@ -232,6 +415,13 @@ async function post(path,key=''){
  try{return (await (await fetch(path,{method:'POST',headers:{'X-Cluster':'watch','Content-Type':'application/json'},body:JSON.stringify({key})})).json()).msg}
  catch{return '后台连接失败'}
 }
+async function toggleManualOff(host,off){
+ if(!data||data.demo)return
+ try{
+  const r=await (await fetch('/manual_off',{method:'POST',headers:{'X-Cluster':'watch','Content-Type':'application/json'},body:JSON.stringify({host,off})})).json()
+  if(r.ok)await refresh()
+ }catch{}
+}
 async function bindBot(b){b.disabled=true;$('result').textContent='正在验证…';$('result').textContent=await post('/bot',$('token').value);$('token').value='';b.disabled=false;refresh()}
 async function unbind(){if(confirm('停止企业微信推送并移入回收站？')){$('result').textContent=await post('/off'); refresh()}}
 $('dlg').onclose=()=>{$('token').value='';$('result').textContent=''}
@@ -262,13 +452,13 @@ const taskHtml=(t,offline,gpus)=>{
  const eta=s=>show?elapsed(s):'—'
  const missing=t.eta_incomplete||[]
  const compute='计算 ETA '+eta(t.compute_eta_seconds)
- const wall='<span class="eta">墙钟 ETA '+(show&&missing.length?'待估算':eta(t.wall_eta_seconds))+'</span>'
+ const wall='<span class="eta">'+(t.queue_tag?'本组':'')+'墙钟 ETA '+(show&&missing.length?'待估算':eta(t.wall_eta_seconds))+'</span>'
  const cost=(count,avg,total,label)=>count?label+' '+esc(count)+' 次'+(avg==null?'（待采样）':' × '+Number(avg).toFixed(avg<10?2:1)+' 秒 ≈ '+elapsed(total)):''
  const detail=[]
  if(show&&t.pending_overhead==='validation')detail.push('<b class="good">验证中'+(plan.kind==='driver'&&t.pids?.length>1?' · GPU 0 验证，其余卡等待':'')+'</b>')
  else if(show&&possibleValidation(t,gpus))detail.push('<b class="eta">可能正在验证 · 根据进度和单卡高负载推测</b>')
  if(show&&t.compute_eta_seconds!=null){
-  if(!missing.length&&Number.isFinite(t.wall_eta_seconds))detail.push('<b>预计完成 '+stamp(t.sample_at+t.wall_eta_seconds)+'</b>')
+  if(!missing.length&&Number.isFinite(t.wall_eta_seconds))detail.push('<b>'+(t.queue_tag?'本组':'')+'预计完成 '+stamp(t.sample_at+t.wall_eta_seconds)+'</b>')
   if(unit>1&&Number.isFinite(t.remaining_updates))detail.push('剩余 '+Math.ceil(t.remaining_updates).toLocaleString('zh-CN')+' 次更新 · 每次 '+esc(unit)+' 微步')
   const val=cost(t.remaining_validations,t.validation_avg_seconds,t.validation_eta_seconds,plan.combined?'验证含保存':'验证')
   const save=cost(t.remaining_saves,t.save_avg_seconds,t.save_eta_seconds,plan.estimate_save?'额外保存（估）':'额外保存')
@@ -295,9 +485,30 @@ function gpu([i,name,t,u,m,total,w,cap,f]){
   '<div class="power"><span>功耗 '+metric(w,' W')+'</span><span class="limit">上限 '+metric(cap,' W')+'</span></div>'+
   '<small>'+memory+'　风扇 '+metric(f,'%')+'</small></div>'
 }
+function fmtSize(gb){
+ if(!Number.isFinite(gb))return '—'
+ return gb>=1024?(gb/1024).toFixed(2)+' TiB':gb.toFixed(1)+' GiB'
+}
+function disksHtml(v){
+ const list=Array.isArray(v.disks)?v.disks:[]
+ if(!list.length)return '<small>磁盘 '+metric(v.disk,'%')+' · 剩 '+metric(v.free,' GiB')+'</small>'
+ return '<div class="disks">'+list.map(d=>{
+  const pct=Number.isFinite(d.pct)?Math.min(100,Math.max(0,d.pct)):0
+  const label=[d.kind,d.model,d.fstype].filter(Boolean).join(' · ')
+  return '<div class="disk-row"><div class="disk-head"><b>'+esc(d.mount)+'</b><span>'+esc(label)+'</span><b class="'+(pct>=90?'bad':'')+'">'+esc(d.pct)+'%</b></div>'+
+   '<div class="disk-bar"><i class="'+(pct>=90?'warn':'')+'" style="width:'+pct.toFixed(1)+'%"></i></div>'+
+   '<div class="disk-cap"><span>已用 '+fmtSize(d.used_gb)+'</span><span>可用 '+fmtSize(d.avail_gb)+'</span><span>共 '+fmtSize(d.total_gb)+'</span></div></div>'
+ }).join('')+'</div>'
+}
 function draw(){
  if(!data)return
  $('phoneState').textContent=data.phone?.message||''
+ const link=$('phoneLink'), url=data.phone?.link||''
+ link.hidden=!url
+ if(url){
+  link.href=url
+  link.textContent=url.startsWith('https://login.tailscale.com/')?'前往 Tailscale 授权':url
+ }else link.removeAttribute('href')
  $('demo').hidden=!data.demo
  $('panel').hidden=!!data.demo
  $('bot').disabled=$('stop').disabled=!!data.demo
@@ -309,13 +520,13 @@ function draw(){
  document.querySelectorAll('#panel button,#dlg button.primary,#dlg button[onclick="unbind()"],#token').forEach(b=>b.disabled=!!data.demo)
  const nodes=data.hosts.map(h=>{
   const n={tasks:[],gpus:[],alerts:{},...data.nodes[h],h}
-  if(n.seen&&(data.disconnected||n.stale||Date.now()/1000-n.seen>180)){
+  if(!n.manual_off&&n.seen&&(data.disconnected||n.stale||Date.now()/1000-n.seen>180)){
    n.stale=true;n.error='数据过期'
   }
   return n
  })
- const expired=nodes.filter(v=>v.stale).length
- const online=nodes.filter(v=>v.seen&&!v.error),cards=online.flatMap(v=>v.gpus),warnings=nodes.flatMap(v=>Object.values(v.alerts).map(a=>v.h+' · '+a))
+ const expired=nodes.filter(v=>v.stale&&!v.manual_off).length
+ const online=nodes.filter(v=>v.seen&&!v.error&&!v.manual_off),cards=online.flatMap(v=>v.gpus),warnings=nodes.filter(v=>!v.manual_off).flatMap(v=>Object.values(v.alerts).map(a=>v.h+' · '+a))
  $('bot').textContent=data.enabled?'企业微信 · 已绑定':'绑定企业微信'
  $('banner').textContent=[data.disconnected?'看板连接中断':null,expired?expired+' 台数据过期，下方保留最后一次采样，已排除在线统计和 ETA':null,data.error,data.delivery&&!data.delivery.includes('成功')?data.delivery:'',...warnings].filter(Boolean).join('　/　')
  $('banner').style.background=expired||data.disconnected?'#882c21':''
@@ -325,19 +536,28 @@ function draw(){
  $('status').textContent='最近采样 '+when(data.updated)+'　'+(data.delivery||'')
  if(data.updated && Date.now()/1000-data.updated>155)$('status').textContent+=' · 数据过期'
  $('events').textContent=data.events.join('\n')||'暂无事件'
+ const dlog=data.delivery_log||[]
+ $('deliveryCount').textContent=dlog.length?'最近 '+dlog.length+' 批':''
+ $('deliveryLog').textContent=dlog.map(x=>stamp(x.at)+' · '+(x.kind==='alert'?'告警('+x.count+'条)':'报告')+' · '+(x.ok?'成功':x.status)+' · '+x.preview).join('\n')||'暂无推送记录'
  $('grid').innerHTML=nodes.map(v=>{
- const problem=v.training_status==='SUSPECTED_STALLED'?'疑似停滞':v.training_status==='FAILED'?'训练失败':''
- const err=v.error||problem||Object.keys(v.alerts).length,run=busy(v)
- if(mode===1&&(!run||v.error)||mode===2&&(run||v.error||!v.seen)||mode===3&&!err)return ''
+ const manual=!!v.manual_off
+ const problem=!manual&&(v.training_status==='SUSPECTED_STALLED'?'疑似停滞':v.training_status==='FAILED'?'训练失败':'')
+ const err=!manual&&(v.error||problem||Object.keys(v.alerts).length),run=!manual&&busy(v)
+ if(mode===1&&(!run||v.error||manual)||mode===2&&(run||v.error||manual||!v.seen)||mode===3&&!err)return ''
  const port=Number.isInteger(v.ssh_port)?':'+v.ssh_port+' · ':''
- const origin=[v.source,!v.error&&v.training_status].filter(Boolean).map(esc).join(' · ')
+ const origin=[v.source,!v.error&&!manual&&v.training_status].filter(Boolean).map(esc).join(' · ')
  const uptime=Number.isFinite(v.uptime)?Math.floor(v.uptime/3600)+' h':'—'
- return '<article class="'+(err?'warn':'')+'"><header data-host="'+esc(v.h)+'">'+esc(v.h.replace('Server5090DV2-ECC','ECC'))+'<em class="'+(err?'bad':run?'good':'')+'">'+esc(v.error||problem||(!v.seen?'待采样':err?'告警':run?'有任务':'空闲'))+'</em></header>'+
- '<small>'+port+(v.host?esc(v.host)+' · ':'')+(v.error?'上次在线 '+when(v.seen):'开机 '+uptime)+'</small>'+
- (origin?'<small class="source">'+origin+'</small>':'')+(v.degraded?'<small class="degraded">'+esc(v.degraded)+'</small>':'')+
- (v.seen?'<div class="task">'+(v.evaluation?'<p>'+esc(v.evaluation)+'</p>':'')+(v.tasks.map(t=>taskHtml(t,v.error,v.gpus)+'<small>GPU PID '+esc(t.pids?.join(', ')||'—')+'</small>').join('')||(v.evaluation?'':run?'训练进度未上报':'未检测到计算任务'))+'</div>'+v.gpus.map(gpu).join('')+plot(v.history)+'<small>CPU '+metric(v.cpu,'%')+'　内存 '+metric(v.ram,'%')+'　磁盘 '+metric(v.disk,'%')+' · 剩 '+metric(v.free,' GiB')+'</small>':'')+'</article>'
+ const fans=(v.fan_services||[]).filter(f=>f.expected||f.state==='active')
+ const fanBad=fans.filter(f=>f.expected&&f.state!=='active')
+ const fanLine=fans.length?'　风扇服务 '+(fanBad.length?'<span class="bad">失效('+esc(fanBad.map(f=>f.unit).join(','))+')</span>':'<span class="good">正常</span>'):''
+ const toggleBtn=data.demo?'':'<button style="font-size:11px;padding:2px 8px;margin-left:8px" onclick="toggleManualOff(\''+esc(v.h)+'\','+(!manual)+')">'+(manual?'取消关机标记':'标记人工关机')+'</button>'
+ return '<article class="'+(err?'warn':'')+'"><header data-host="'+esc(v.h)+'">'+esc(v.h.replace('Server5090DV2-ECC','ECC'))+'<em class="'+(manual?'':err?'bad':run?'good':'')+'">'+esc(manual?'人工关机':v.error||problem||(!v.seen?'待采样':err?'告警':run?'有任务':'空闲'))+'</em></header>'+
+ '<small>'+port+(v.host?esc(v.host)+' · ':'')+(manual||v.error?'上次在线 '+when(v.seen):'开机 '+uptime)+toggleBtn+'</small>'+
+ (origin?'<small class="source">'+origin+'</small>':'')+(v.degraded&&!manual?'<small class="degraded">'+esc(v.degraded)+'</small>':'')+
+ (v.seen&&!manual?'<div class="task">'+(v.evaluation?'<p>'+esc(v.evaluation)+'</p>':'')+(v.tasks.map(t=>taskHtml(t,v.error,v.gpus)+'<small>GPU PID '+esc(t.pids?.join(', ')||'—')+'</small>').join('')||(v.evaluation?'':run?'训练进度未上报':'未检测到计算任务'))+'</div>'+v.gpus.map(gpu).join('')+plot(v.history)+'<small>CPU '+metric(v.cpu,'%')+'　内存 '+metric(v.ram,'%')+(fanLine)+'</small>'+disksHtml(v):'')+'</article>'
  }).join('')||'没有符合条件的节点'
  nodeOrder.apply(data.hosts)
+ zeroQueues.render(nodes)
 }
 document.querySelectorAll('nav button:not(#orderOpen)').forEach((b,i)=>b.onclick=()=>{mode=i;document.querySelector('nav .on').classList.remove('on');b.classList.add('on');draw()})
 async function refresh(){try{data=await (await fetch('/api',{signal:AbortSignal.timeout(4500)})).json();draw()}catch{if(data?.hosts){data.disconnected=true;draw()}$('status').textContent='后台未连接 · 当前为旧数据'}}

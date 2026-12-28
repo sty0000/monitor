@@ -359,13 +359,186 @@ def evaluation_status(active):
     return ' · '.join(parts)
 
 
-def collect_tasks(apps: dict[str, str], *, selected_only: bool = False) -> tuple[list[dict], str]:
+def zero15_queue(root, hostname, launcher, follower=False):
+    """Read only formal queue metadata. The launcher writes success after checking both checkpoints."""
+    if not (root/'queue.json').is_file():
+        return None
+    try:
+        info = json.loads(read(root/'queue.json'))
+        tags = info['jobs']
+        # A transferred single job has an explicit manifest, unlike the original queues.
+        single = info.get('transfer') == 'ServerPro4000-2' and hostname.lower() == 'pro4000'
+        count = 1 if single else 3
+        if (info['hostname'] != hostname.lower() or info['guidance'] != 'zero'
+                or not isinstance(tags, list) or len(tags) != count or len(set(tags)) != count
+                or any(not re.fullmatch(r'l[0-9]{4}_s[0-9]{1,6}', tag) for tag in tags)):
+            return {'error': True}
+        # The original launchers read the three-item manifest only at startup.
+        # A reservation removes the unstarted transfer from the source, never a success.
+        extra = None
+        if not single and hostname.lower() in ('pro4000', 'pro4500'):
+            source = hostname.lower() == 'pro4000'
+            marker = root/'train'/tags[-1]/'assigned.json' if source else root/'assigned_0425.json'
+            if marker.is_file():
+                transfer = json.loads(read(marker))
+                tag = transfer['tag']
+                if (transfer.get('from') != 'pro4000' or transfer.get('to') != 'pro4500'
+                        or not re.fullmatch(r'l[0-9]{4}_s[0-9]{1,6}', tag)):
+                    return {'error': True}
+                if source:
+                    if (tags[-1] != tag or (marker.parent/'success').exists()
+                            or (marker.parent/'stdout.log').exists()):
+                        return {'error': True}
+                    tags = tags[:-1]
+                else:
+                    if tag in tags:
+                        return {'error': True}
+                    extra = tag
+                    tags = tags + [tag]
+        jobs = []
+        for tag in tags:
+            folder = root/'train'/tag
+            done = ((folder/'success').is_file() or any(
+                marker.is_file() for marker in folder.glob('recovery_*/success')))
+            job = dict(tag=tag, done=done)
+            jobs.append(job)
+            if done:
+                continue
+            cfg = json.loads(read(root/'configs'/(tag+'.json')))
+            ex = cfg['execution']
+            updates, acc = ex['updates'], ex['accumulation_steps']
+            interval = ex['val_interval_micro_iterations']
+            if (cfg['run_name'] != 'zero_'+tag or cfg['guidance'] != 'zero'
+                    or not all(type(v) is int and v > 0 for v in (updates, acc, interval))
+                    or interval % acc or updates * acc != ex['micro_iterations']):
+                return {'error': True}
+            job.update(updates=updates, validations=updates*acc//interval)
+        if extra and not jobs[-1]['done']:
+            launcher = follower and (launcher or all(j['done'] for j in jobs[:-1]))
+        return dict(jobs=jobs, launcher=launcher)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        # A missing/malformed manifest must not invalidate the rest of the node.
+        return {'error': True}
+
+
+def fan_services():
+    """Detect expected GPU fan services (enabled systemd units + transient ECC fan scripts)."""
+    ignored = {'ubuntu-fan.service', 'fancontrol.service'}
+    states = {}
+    expected = set()
+    try:
+        out = subprocess.check_output(
+            ['systemctl', 'list-units', '--type=service', '--all', '--no-pager', '--no-legend', '*fan*'],
+            timeout=4, stderr=subprocess.DEVNULL, text=True)
+        for line in out.splitlines():
+            parts = line.lstrip('● ').split()
+            if len(parts) >= 3 and parts[0].endswith('.service') and parts[0] not in ignored:
+                states[parts[0]] = parts[2]
+    except Exception:
+        pass
+    try:
+        out = subprocess.check_output(
+            ['systemctl', 'list-unit-files', '--type=service', '--no-pager', '--no-legend', '*fan*'],
+            timeout=4, stderr=subprocess.DEVNULL, text=True)
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith('.service') and parts[0] not in ignored and parts[1] == 'enabled':
+                expected.add(parts[0])
+    except Exception:
+        pass
+    try:
+        for script in (Path.home() / '.agent_tmp').glob('ecc*-fan60-*/all6.py'):
+            m = re.match(r'^ecc(\d+)-fan60-', script.parent.name)
+            if m:
+                expected.add(f'ecc{m[1]}-fans-all60.service')
+    except OSError:
+        pass
+    units = sorted(expected | {u for u, s in states.items() if s == 'active'})
+    return [dict(unit=u, state=states.get(u, 'inactive'), expected=u in expected) for u in units]
+
+
+def disk_details():
+    """Collect mounted real filesystems with parent physical disk type/model and GiB usage."""
+    parents = {}
+    try:
+        out = subprocess.check_output(
+            ['lsblk', '-d', '-e', '7', '-no', 'NAME,TRAN,ROTA,MODEL'],
+            timeout=4, stderr=subprocess.DEVNULL, text=True)
+        for line in out.splitlines():
+            parts = line.split(None, 3)
+            if not parts:
+                continue
+            name = parts[0]
+            tran = (parts[1] if len(parts) > 1 else '').lower()
+            rota = parts[2] if len(parts) > 2 else ''
+            model = (parts[3] if len(parts) > 3 else '').strip()
+            if tran == 'nvme' or name.startswith('nvme'):
+                kind = 'NVMe'
+            elif tran == 'usb':
+                kind = 'USB'
+            elif rota == '1':
+                kind = 'HDD'
+            elif rota == '0':
+                kind = 'SSD'
+            else:
+                kind = tran.upper() if tran else 'Disk'
+            parents[name] = (kind, model[:36])
+    except Exception:
+        pass
+
+    skip_fs = {'tmpfs', 'devtmpfs', 'squashfs', 'efivarfs', 'overlay', 'proc', 'sysfs', 'ramfs', 'autofs', 'nsfs'}
+    skip_prefix = ('/boot', '/snap', '/run', '/sys', '/proc', '/dev')
+    seen_dev = {}
+    try:
+        env = dict(os.environ, LC_ALL='C')
+        out = subprocess.check_output(
+            ['df', '-PT', '-B1', '-x', 'tmpfs', '-x', 'devtmpfs', '-x', 'squashfs', '-x', 'efivarfs', '-x', 'overlay'],
+            timeout=4, stderr=subprocess.DEVNULL, text=True, env=env)
+        for line in out.splitlines()[1:]:
+            parts = line.split(None, 6)
+            if len(parts) < 7:
+                continue
+            src, fstype, total_s, used_s, avail_s, _, mount = parts
+            if fstype in skip_fs or any(mount == p or mount.startswith(p + '/') for p in skip_prefix):
+                continue
+            try:
+                total, used, avail = int(total_s), int(used_s), int(avail_s)
+            except ValueError:
+                continue
+            if total <= 0:
+                continue
+            if src in seen_dev and len(seen_dev[src]['mount']) <= len(mount):
+                continue
+            dev = Path(src).name if src.startswith('/dev/') else src
+            kind, model = (fstype.upper(), '')
+            if fstype in ('nfs', 'nfs4', 'cifs', 'smb3', 'fuse.sshfs'):
+                kind = 'NAS'
+            elif src.startswith('/dev/'):
+                m = re.match(r'^(nvme\d+n\d+)p\d+$', dev) or re.match(r'^([a-z]+)\d+$', dev)
+                base = m[1] if m else dev
+                if base in parents:
+                    kind, model = parents[base]
+            used_gb = round(used / 2**30, 1)
+            avail_gb = round(avail / 2**30, 1)
+            total_gb = round(total / 2**30, 1)
+            pct = round(100 * used / max(1, used + avail), 1)
+            seen_dev[src] = dict(mount=mount, dev=dev, kind=kind, model=model, fstype=fstype,
+                                 used_gb=used_gb, avail_gb=avail_gb, total_gb=total_gb, pct=pct)
+    except Exception:
+        pass
+    return sorted(seen_dev.values(), key=lambda d: (0 if d['mount'] == '/' else 1, d['mount']))
+
+
+def _collect_tasks_and_queue(apps: dict[str, str], *, selected_only: bool = False) -> tuple[list[dict], str, bool, bool]:
     """Share the Linux task/log reader between Agent and the standalone SSH probe."""
     if not Path('/proc/self').exists():
         raise OSError("task inspection requires Linux /proc")
     tasks={}
     active_evaluations=set()
     lap_root=Path.home()/'lap15_1225'
+    queue_root=Path.home()/'nafnet_zero15_20261225'
+    launcher=False
+    follower=False
     for proc in Path('/proc').glob('[0-9]*'):
         if selected_only and proc.name not in apps:
             continue
@@ -376,6 +549,14 @@ def collect_tasks(apps: dict[str, str], *, selected_only: bool = False) -> tuple
             if not scripts and '-m' in args and args.index('-m')+1<len(args):
                 scripts=[args[args.index('-m')+1]]
             script=scripts[-1] if scripts else Path(apps.get(pid,'GPU')).name
+            if (script=='follow_0425.py' and Path(args[0]).name.startswith('python')
+                    and (proc/'cwd').readlink()==queue_root):
+                follower=True
+            if (script in ('run_single.py','run_queue.py','run_now.py','run_queue_recovery.py','recover_ecc3.py')
+                    and ('train' in args or script=='recover_ecc3.py')
+                    and Path(args[0]).name.startswith('python')
+                    and (proc/'cwd').readlink()==queue_root):
+                launcher=True
             activity=lap15_activity(proc,args,script,lap_root)
             if activity:
                 active_evaluations.add(activity)
@@ -385,6 +566,7 @@ def collect_tasks(apps: dict[str, str], *, selected_only: bool = False) -> tuple
             if lap15:
                 name='NAFNet1024 + DDBE · NIH 15 组推理（分片，不含汇总）'
             folder=log=None
+            queue_tag=None
             def path(key):
                 v=Path(args[args.index(key)+1])
                 return v if v.is_absolute() else (proc/'cwd').readlink() / v
@@ -397,6 +579,9 @@ def collect_tasks(apps: dict[str, str], *, selected_only: bool = False) -> tuple
                 except OSError: pass
             if script=='driver.py' and '--config' in args:
                 cfg=path('--config')
+                if (cfg.parent==queue_root/'configs' and '--preflight' not in args
+                        and re.fullmatch(r'l[0-9]{4}_s[0-9]{1,6}',cfg.stem)):
+                    queue_tag=cfg.stem
                 label=cfg.stem.removeprefix('config_')
                 if label=='config': label=cfg.parent.name
                 if '--resume' in args: folder=path('--resume').parent.parent
@@ -417,6 +602,8 @@ def collect_tasks(apps: dict[str, str], *, selected_only: bool = False) -> tuple
                     info=latest(folder/('run.log' if script=='driver.py' else 'updates.jsonl'),plan)
                 tasks[name]=dict(name=name,pids=tasks.get(name,{}).get('pids',[]),
                                  target=target,plan=plan,**info)
+            if queue_tag:
+                tasks[name]['queue_tag']=queue_tag
             if lap15 and 'completed_groups' not in tasks[name]:
                 tasks[name].update(lap15_progress(cwd,time.time()))
             if pid in apps:
@@ -434,7 +621,12 @@ def collect_tasks(apps: dict[str, str], *, selected_only: bool = False) -> tuple
         if starts:
             task['process_started_at']=min(starts)
         task['pids']=sorted(set(task.get('pids', [])))
-    return list(tasks.values())[:25], evaluation_status(active_evaluations)
+    return list(tasks.values())[:25], evaluation_status(active_evaluations), launcher, follower
+
+
+def collect_tasks(apps: dict[str, str], *, selected_only: bool = False) -> tuple[list[dict], str]:
+    tasks, evaluation, _, _ = _collect_tasks_and_queue(apps, selected_only=selected_only)
+    return tasks, evaluation
 
 
 def collect():
@@ -443,7 +635,8 @@ def collect():
     for row in smi('gpu','index,name,temperature.gpu,utilization.gpu,memory.used,memory.total,power.draw,power.limit,fan.speed'):
         if len(row)==9: gpus.append([row[0],row[1]]+list(map(num,row[2:])))
     apps={r[0]:r[1] for r in smi('compute-apps','pid,process_name') if len(r)==2 and r[0].isdigit()}
-    tasks,evaluation=collect_tasks(apps)
+    tasks,evaluation,launcher,follower=_collect_tasks_and_queue(apps)
+    queue_root=Path.home()/'nafnet_zero15_20261225'
     time.sleep(.3)
     end=cpu()
     memory={x.split(':')[0]:int(x.split()[1]) for x in read('/proc/meminfo').splitlines()}
@@ -451,7 +644,9 @@ def collect():
     print(json.dumps(dict(host=socket.gethostname(),boot=read('/proc/sys/kernel/random/boot_id').strip(),
         uptime=int(float(read('/proc/uptime').split()[0])),cpu=round(100*(1-(end[1]-start[1])/max(1,end[0]-start[0])),1),
         ram=round(100*(1-memory['MemAvailable']/memory['MemTotal']),1),free=round(disk.free/2**30,1),
-        disk=round(100*disk.used/disk.total,1),gpus=gpus,tasks=tasks,
+        disk=round(100*disk.used/disk.total,1),disks=disk_details(),gpus=gpus,tasks=tasks,
+        fan_services=fan_services(),
+        queue=zero15_queue(queue_root,socket.gethostname(),launcher,follower),
         evaluation=evaluation)))
 
 

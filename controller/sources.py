@@ -70,12 +70,14 @@ def load_targets(path: Path) -> dict[str, Target]:
     return targets
 
 
-def ssh_sample(node: Target) -> dict:
+def ssh_sample(node: Target, *, manual_off: bool = False) -> dict:
     # Never pass a token or a remote command from YAML. Streaming a file
     # avoids Windows communicate(input=...) blocking before its timeout.
+    connect_timeout = 4 if manual_off else 6
+    run_timeout = 10 if manual_off else (17 if node.api else 23)
     args = ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
             "-oUpdateHostKeys=no", "-oClearAllForwardings=yes", "-oForwardAgent=no",
-            "-oConnectTimeout=6", "-oServerAliveInterval=5", "-oServerAliveCountMax=2"]
+            f"-oConnectTimeout={connect_timeout}", "-oServerAliveInterval=5", "-oServerAliveCountMax=2"]
     if node.ssh_port:
         args += ["-p", str(node.ssh_port)]
     if not node.ssh:
@@ -83,10 +85,14 @@ def ssh_sample(node: Target) -> dict:
     args += [node.ssh, "python3 -IB -"]
     try:
         with Path(task_probe.__file__).open("rb") as source:
-            p = subprocess.run(args, stdin=source, capture_output=True, timeout=17 if node.api else 23,
+            p = subprocess.run(args, stdin=source, capture_output=True, timeout=run_timeout,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if p.returncode:
-            return {"error": "SSH 认证失败" if b"Permission denied" in p.stderr else "SSH 或采集失败"}
+            if b"Permission denied" in p.stderr:
+                return {"error": "SSH 认证失败"}
+            if b"host key" in p.stderr.lower():
+                return {"error": "主机密钥异常"}
+            return {"error": "SSH 或采集失败"}
         value = json.loads(p.stdout.decode().strip().splitlines()[-1])
         json.dumps(value, allow_nan=False)
         value["tasks"] = [_task(task) for task in value["tasks"]]
@@ -107,7 +113,8 @@ def _task(raw: dict) -> dict:
                "validation_events save_events validation_at_step pending_overhead "
                "validation_avg_seconds save_avg_seconds save_last_step completed_groups "
                "log_updated_at validation_last_at save_last_at validation_last_step "
-               "validation_samples save_samples validation_last_seconds save_last_seconds")
+               "validation_samples save_samples validation_last_seconds save_last_seconds "
+               "queue_tag")
     result = {k: raw[k] for k in allowed.split() if k in raw}
     plan = raw.get("plan") or {}
     keys = ("kind unit combined val_after val_every final_val save_every save_at "
@@ -162,6 +169,9 @@ def normalize(status: dict, now: float) -> dict:
                 agent_low_usage=status.get("low_usage_notify_enabled") is not False,
                 agent_notifies=status.get("notify_enabled") is not False and status.get("notifier_order_active") != [],
                 source="Monitor" if "protocol_version" in status else "旧版 Monitor")
+    for extra_key in ("disks", "fan_services", "queue"):
+        if extra_key in sample:
+            data[extra_key] = sample[extra_key]
     if not isinstance(data["agent_alert"], (str, type(None))) or not isinstance(training, (str, type(None))):
         raise ValueError("invalid alert or training status")
     if "tasks" not in sample:
@@ -170,9 +180,13 @@ def normalize(status: dict, now: float) -> dict:
     return data
 
 
-def sample(node: Target, *, client=None, probe: Callable = ssh_sample) -> dict:
-    if not node.api:
+def sample(node: Target, *, client=None, probe: Callable = ssh_sample, manual_off: bool = False) -> dict:
+    def _run_probe() -> dict:
+        if manual_off and probe is ssh_sample:
+            return probe(node, manual_off=True)
         return probe(node)
+    if not node.api:
+        return _run_probe()
     reply = (client or HttpNodeClient()).status(node.api)
     if reply.error:
         reason = ERRORS.get(reply.error.code, "Monitor 请求失败")
@@ -186,14 +200,15 @@ def sample(node: Target, *, client=None, probe: Callable = ssh_sample) -> dict:
         reason = data.get("error")
         if not reason:
             if node.ssh and "tasks" not in reply.status["sample"]:
-                extra = probe(node)
+                extra = _run_probe()
                 if "error" not in extra:
                     if data["boot"] and extra["boot"] != data["boot"]:
                         return {"error": "Monitor 与 SSH 启动标识不一致"}
                     api_sample = reply.status["sample"]
                     supplement = extra["tasks"]
                     evaluation = extra.get("evaluation", "")
-                    if reply.status.get("config_summary", {}).get("monitor", {}).get("gpu_ids"):
+                    gpu_scoped = bool(reply.status.get("config_summary", {}).get("monitor", {}).get("gpu_ids"))
+                    if gpu_scoped:
                         pids = {str(pid) for card in api_sample["gpus"] for pid in card.get("compute_pids", [])}
                         supplement = [dict(task, pids=matched) for task in supplement
                                       if (matched := [str(p) for p in task.get("pids", []) if str(p) in pids])]
@@ -203,6 +218,11 @@ def sample(node: Target, *, client=None, probe: Callable = ssh_sample) -> dict:
                     for key in ("boot", "host", "uptime", "free", "disk", "cpu", "ram"):
                         if data[key] in (None, ""):
                             data[key] = extra.get(key)
+                    for key in ("disks", "fan_services"):
+                        if key not in data and key in extra:
+                            data[key] = extra[key]
+                    if not gpu_scoped and "queue" not in data and "queue" in extra:
+                        data["queue"] = extra["queue"]
                     data.pop("degraded", None)
                 else:
                     data["degraded"] = "SSH 未能补充训练进度"
@@ -210,7 +230,7 @@ def sample(node: Target, *, client=None, probe: Callable = ssh_sample) -> dict:
             return data
         if not node.ssh:
             return data
-    fallback = probe(node)
+    fallback = _run_probe()
     if "error" in fallback:
         return {"error": reason + "，" + fallback["error"]}
     return dict(fallback, source="SSH 回退", degraded=reason)

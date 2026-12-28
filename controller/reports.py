@@ -30,6 +30,7 @@ def next_time(p,ts):
 def matches(p,v):
     c=p['cond']
     if c=='all': return True
+    if v.get('manual_off'): return False
     if c=='alert': return bool(v.get('alerts'))
     if c=='offline': return bool(v.get('error'))
     if v.get('error') or not v.get('seen'): return False
@@ -43,6 +44,7 @@ def matches(p,v):
 
 def row(h,v):
     name=h.replace('Server5090DV2-ECC-','ECC-').removeprefix('Server')
+    if v.get('manual_off'): return name+' · 人工关机'
     if v.get('error') or not v.get('seen'): return name+' · '+v.get('error','未采样')
     def val(x): return '—' if x is None else str(round(x,1))
     gpu=' / '.join(val(g[3])+'% '+val(g[2])+'°C' for g in v['gpus']) or 'GPU 未报告'
