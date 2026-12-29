@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
+
+import pytest
 
 from monitor.doctor import DoctorCheck, check_dcgm_service, check_history_file, check_systemd_runtime, check_systemd_service_file, render_checks, run_doctor
 
@@ -19,6 +22,8 @@ dashboard:
 platform:
   profile: auto
   telemetry_order: [dcgm, nvidia_smi]
+history:
+  enabled: false
 ''',
         encoding="utf-8",
     )
@@ -37,11 +42,24 @@ def test_render_checks_includes_hints_and_summary() -> None:
     assert "summary: errors=1 warnings=1" in text
 
 
-def test_run_doctor_reports_missing_config(tmp_path: Path) -> None:
-    checks = run_doctor(
+@pytest.fixture
+def local_doctor(tmp_path: Path, monkeypatch):
+    """Keep host unit files, systemctl, GPUs and listening ports out of these tests."""
+    monkeypatch.setattr("monitor.doctor.shutil.which", lambda name: None)
+    monkeypatch.setattr("monitor.doctor.GPUCollector.detect_platform", lambda *args, **kwargs: {})
+    monkeypatch.setattr("monitor.doctor._port_is_open", lambda host, port: False)
+    return partial(
+        run_doctor,
+        service_file=tmp_path / "missing.service",
+        skip_systemd_checks=True,
+        skip_network_checks=True,
+    )
+
+
+def test_run_doctor_reports_missing_config(tmp_path: Path, local_doctor) -> None:
+    checks = local_doctor(
         config_path=tmp_path / "missing.yaml",
         env_path=tmp_path / "missing.env",
-        skip_network_checks=True,
     )
 
     by_name = {check.name: check for check in checks}
@@ -49,13 +67,13 @@ def test_run_doctor_reports_missing_config(tmp_path: Path) -> None:
     assert by_name["env_file"].status == "warn"
 
 
-def test_run_doctor_loads_config_and_env_without_network(tmp_path: Path) -> None:
+def test_run_doctor_loads_config_and_env_without_network(tmp_path: Path, local_doctor) -> None:
     config_path = tmp_path / "config.yaml"
     env_path = tmp_path / "gpu-monitor.env"
     _write_config(config_path)
     env_path.write_text("GPU_MONITOR_DASHBOARD_AUTH_TOKEN=env-token\n", encoding="utf-8")
 
-    checks = run_doctor(config_path=config_path, env_path=env_path, skip_network_checks=True)
+    checks = local_doctor(config_path=config_path, env_path=env_path)
 
     by_name = {check.name: check for check in checks}
     assert by_name["config"].status == "ok"
@@ -63,7 +81,16 @@ def test_run_doctor_loads_config_and_env_without_network(tmp_path: Path) -> None
     assert "api_health" not in by_name
 
 
-def test_check_systemd_service_file_detects_common_exec_risks(tmp_path: Path) -> None:
+def test_check_systemd_service_file_detects_common_exec_risks(tmp_path: Path, monkeypatch) -> None:
+    # Keep /home/ for ProtectHome semantics, without probing the runner's home.
+    real_stat = Path.stat
+
+    def missing_paths(path, *args, **kwargs):
+        if path in (Path("/home/ubuntu/monitor"), Path("/missing/python")):
+            raise FileNotFoundError(2, "fixture path not found")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", missing_paths)
     service = tmp_path / "gpu-monitor-dashboard.service"
     env_file = tmp_path / "gpu-monitor.env"
     config_path = tmp_path / "missing-config.yaml"
@@ -85,6 +112,7 @@ def test_check_systemd_service_file_detects_common_exec_risks(tmp_path: Path) ->
     by_name = {check.name: check for check in checks}
 
     assert by_name["systemd_service_file"].status == "ok"
+    assert by_name["service_working_directory"].status == "warn"
     assert by_name["service_execstart_python"].status == "warn"
     assert by_name["service_execstart_config"].status == "warn"
     assert by_name["service_environment_file"].status == "warn"
@@ -114,7 +142,53 @@ def test_check_systemd_service_file_handles_permission_error(tmp_path: Path, mon
     assert by_name["service_execstart_config"].status == "warn"
 
 
-def test_run_doctor_accepts_service_file_override(tmp_path: Path) -> None:
+def _deny_file_read(monkeypatch, blocked: Path) -> None:
+    # Metadata is accessible, but the contents are not, even when running as root.
+    real_open = Path.open
+
+    def deny_read(path, *args, **kwargs):
+        if path == blocked:
+            raise PermissionError("private-error-detail")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_read)
+
+
+@pytest.mark.parametrize("denied", ["service", "env"])
+def test_doctor_handles_unreadable_systemd_files(tmp_path: Path, monkeypatch, local_doctor, denied) -> None:
+    service = tmp_path / "test.service"
+    env = tmp_path / "test.env"
+    service.write_text(f"[Service]\nEnvironmentFile={env}\nUser=unit-user\n", encoding="utf-8")
+    env.write_text("GPU_MONITOR_DASHBOARD_AUTH_TOKEN=fixture-only\n", encoding="utf-8")
+    _deny_file_read(monkeypatch, service if denied == "service" else env)
+    checks = local_doctor(config_path=tmp_path / "missing.yaml", env_path=env, service_file=service)
+    by_name = {check.name: check for check in checks}
+    assert by_name["platform"].status == "ok"
+    assert "fixture-only" not in render_checks(checks)
+    assert "private-error-detail" not in render_checks(checks)
+    if denied == "service":
+        assert by_name["systemd_service_file"].status == "warn"
+        assert "service_execstart" not in by_name
+        assert by_name["env_file"].status == "ok"
+    else:
+        assert by_name["systemd_service_file"].status == "ok"
+        assert by_name["env_file"].status == "warn"
+        assert by_name["service_environment_file"].status == "warn"
+        assert by_name["service_user"].status == "ok"
+
+
+def test_check_systemd_runtime_skips_comparison_when_unit_unreadable(tmp_path: Path, monkeypatch) -> None:
+    service = tmp_path / "test.service"
+    service.write_text("User=test\n", encoding="utf-8")
+    monkeypatch.setattr("monitor.doctor._run_command", lambda *a, **kw: (True, "User=test\nMainPID=123"))
+    _deny_file_read(monkeypatch, service)
+    by_name = {c.name: c for c in check_systemd_runtime("test", service)}
+    assert by_name["systemd_show"].status == "ok"
+    assert by_name["service_runtime_comparison"].status == "warn"
+    assert "service_runtime_user" not in by_name
+
+
+def test_run_doctor_accepts_service_file_override(tmp_path: Path, local_doctor) -> None:
     import sys
 
     config_path = tmp_path / "config.yaml"
@@ -138,7 +212,7 @@ def test_run_doctor_accepts_service_file_override(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    checks = run_doctor(config_path=config_path, env_path=env_path, service_file=service_path, skip_network_checks=True)
+    checks = local_doctor(config_path=config_path, env_path=env_path, service_file=service_path)
     by_name = {check.name: check for check in checks}
 
     assert by_name["systemd_service_file"].status == "ok"
