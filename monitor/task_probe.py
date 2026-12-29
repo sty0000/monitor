@@ -1,5 +1,5 @@
 """Read-only Linux probe. Sent on stdin, no remote installation."""
-import os, re, json, shutil, socket, time, subprocess
+import io, os, re, json, shutil, socket, stat, time, subprocess
 from pathlib import Path
 
 def read(p):
@@ -28,6 +28,7 @@ def num(s):
 
 from collections import deque
 from datetime import datetime
+from itertools import islice
 from statistics import median
 import math
 
@@ -240,19 +241,206 @@ def log_timing(rows, plan, now):
     return result
 
 
+_LOG_BYTES = 8 * 1024 * 1024
+_HISTORY_BYTES = 16 * 1024 * 1024
+_HEADER_BYTES = 64 * 1024
+_Session = tuple[str, float, int]
+_Resume = tuple[Path, os.stat_result, _Session]
+
+
+def _basic_session(raw: bytes) -> _Session | None:
+    """Identify a BasicSR log by its printed experiment options, before DDP settings."""
+    header = raw[:_HEADER_BYTES].decode('utf-8', errors='replace')
+    start = re.search(r'(?m)^(20[\d-]+ [\d:,\.]+).*Start training from .*?iter:\s*([\d,]+)', header)
+    if not start:
+        return None
+    options = re.search(r'(?ms)^  name: .+?(?=^  dist_params:)', header[:start.start()])
+    if not options or not all(key in options[0] for key in
+                              ('  datasets:', '  train:', '  val:', '    val_freq:', '    total_iter:')):
+        return None
+    return (options[0], datetime.fromisoformat(start[1].replace(',', '.')).timestamp(),
+            int(start[2].replace(',', '')))
+
+
+class _LogRows:
+    """Check launch boundaries in the same pass that supplies timing events."""
+    def __init__(self, raw: bytes, session: _Session | None, until: float = math.inf):
+        self.raw = raw
+        self.session = session
+        self.until = until
+        self.complete = False
+
+    def __iter__(self):
+        with io.TextIOWrapper(io.BytesIO(self.raw), encoding='utf-8', errors='replace') as stream:
+            if self.session is None:
+                yield from _rows(stream)
+                return
+            started, last_step = self.session[1:]
+            seen_start = False
+            valid = True
+            for line in stream:
+                partial = not line.endswith('\n')
+                if partial and valid:
+                    # A terminated process can leave an unfinished progress bar.
+                    # Never infer completed validation from a fragment. Even a
+                    # partial restart or a rollback invalidates this session.
+                    match = re.search(r'(?:\biter:\s*|\bupdate=)(\d[\d,]*)', line)
+                    if ('Start training from' in line or 'resumed mode=' in line
+                            or (match and int(match[1].replace(',', '')) < last_step)):
+                        valid = False
+                for item in _rows((line,)):
+                    kind, at, step, _ = item
+                    if valid:
+                        if kind == 'reset':
+                            valid = not seen_start and at == started
+                            seen_start = True
+                        elif not seen_start or at < started or at >= self.until:
+                            valid = False
+                        elif kind == 'train':
+                            valid = step >= last_step
+                            last_step = step
+                    # The live display can still use a parseable last step.
+                    if not partial or (self.until == math.inf and kind != 'val'):
+                        yield item
+        self.complete = valid and seen_start
+
+
+def _completed_validations(rows: _LogRows, plan: dict, first: int, cutoff: int) -> dict | None:
+    costs = {}
+    last_step, prev = first, None
+    for kind, at, step, _ in rows:
+        if kind == 'train':
+            last_step, prev = step, at
+        elif kind == 'val' and prev is not None:
+            if (step in (None, last_step) and first < last_step <= cutoff and
+                    due_validation(plan, last_step) and at > prev):
+                costs.setdefault(last_step, at - prev)
+            prev = None
+    return costs if rows.complete else None
+
+
+def _unchanged(before: os.stat_result, after: os.stat_result) -> bool:
+    return (os.path.samestat(before, after) and before.st_uid == after.st_uid
+            and before.st_size == after.st_size and before.st_mtime_ns == after.st_mtime_ns)
+
+
+class _LogScan:
+    """One sampling round. Read active logs before considering any sibling history."""
+    def __init__(self):
+        self.active = {}
+        self.history = {}
+        self.remaining = _HISTORY_BYTES
+
+    def current(self, path: Path, plan: dict, now: float) -> tuple[dict, _Resume | None]:
+        empty = dict(step=None, loss=None, log_updated_at=None)
+        try:
+            if not path.is_file():
+                return empty, None
+            with path.open('rb', buffering=0) as stream:
+                meta = os.fstat(stream.fileno())
+                key = meta.st_dev, meta.st_ino
+                if key in self.active:
+                    saved_plan, result, resume = self.active[key]
+                    return (result.copy(), resume) if saved_plan == plan else (empty, None)
+                self.active[key] = plan, empty, None
+                offset = max(0, meta.st_size - _LOG_BYTES)
+                stream.seek(offset)
+                raw = stream.read(meta.st_size - offset)
+                stable = len(raw) == meta.st_size and _unchanged(meta, os.fstat(stream.fileno()))
+            if offset:
+                raw = raw.partition(b'\n')[2]
+            session = None
+            if (stable and plan.get('kind') == 'basic' and plan.get('val_every')
+                    and path.match('resume-*.log') and not path.is_symlink()):
+                try:
+                    session = _basic_session(raw)
+                except (OSError, ValueError, OverflowError):
+                    pass  # A broken header must not hide current training progress.
+            rows = _LogRows(raw, session)
+            result = log_timing(rows, plan, now)
+            resume = None
+            if (session and session[2] and rows.complete and result.get('step') is not None
+                    and 'validation_avg_seconds' not in result):
+                resume = path, meta, session
+            self.active[key] = plan, result, resume
+            return result.copy(), resume
+        except (OSError, ValueError, TypeError, OverflowError):
+            return empty, None
+
+    def _archive(self, path: Path, meta: os.stat_result, *, header: bool) -> bytes:
+        """Reuse the header. Charge every byte, including unrelated log headers."""
+        key = meta.st_dev, meta.st_ino
+        previous, raw = self.history.get(key, (meta, b''))
+        if raw is None:
+            raise ValueError('previous history read failed')
+        size = min(meta.st_size, _HEADER_BYTES) if header else meta.st_size
+        count = size - len(raw)
+        if not _unchanged(previous, meta) or size > _LOG_BYTES or count > self.remaining:
+            raise ValueError('incomplete history')
+        if count > 0:
+            with path.open('rb', buffering=0) as stream:
+                if not _unchanged(meta, os.fstat(stream.fileno())):
+                    raise ValueError('history changed before reading')
+                stream.seek(len(raw))
+                self.remaining -= count
+                # Do not retry a failed read through another task or hard link.
+                self.history[key] = meta, None
+                raw += stream.read(count)
+                if len(raw) != size or not _unchanged(meta, os.fstat(stream.fileno())):
+                    raise ValueError('history changed during reading')
+            self.history[key] = meta, raw
+        if not _unchanged(meta, path.stat(follow_symlinks=False)):
+            raise ValueError('history replaced')
+        return raw[:size]
+
+    def _costs(self, resume: _Resume, plan: dict) -> dict:
+        path, meta, (options, since, cutoff) = resume
+        candidates = []
+        seen = set(self.active)
+        with os.scandir(path.parent) as entries:
+            for entry in islice(entries, 256):
+                if entry.name != 'run.log' and not re.fullmatch(r'resume-[\w.-]+\.log', entry.name):
+                    continue
+                other = Path(entry.path)
+                info = other.stat(follow_symlinks=False)
+                key = info.st_dev, info.st_ino
+                if key in seen or not stat.S_ISREG(info.st_mode) or info.st_uid != meta.st_uid:
+                    continue
+                seen.add(key)
+                session = _basic_session(self._archive(other, info, header=True))
+                if session and session[0] == options and session[1] < since:
+                    candidates.append((session[1], other, info, session))
+        costs = {}
+        for started, other, info, session in sorted(candidates, reverse=True)[:8]:
+            if not cutoff:
+                break
+            # Rollback invalidates all validation steps beyond the new checkpoint.
+            raw = self._archive(other, info, header=False)
+            rows = _LogRows(raw, session, since)
+            segment = _completed_validations(rows, plan, session[2], cutoff)
+            if segment is None:
+                break
+            costs.update(segment)
+            cutoff, since = min(cutoff, session[2]), started
+        return costs if _unchanged(meta, path.stat(follow_symlinks=False)) else {}
+
+    def inherit(self, result: dict, plan: dict, resume: _Resume | None) -> None:
+        if not resume:
+            return
+        try:
+            costs = self._costs(resume, plan)
+        except (OSError, ValueError, OverflowError):
+            return
+        if costs:
+            result.update(validation_avg_seconds=round(sum(costs.values()) / len(costs), 5),
+                          validation_samples=len(costs), validation_history_samples=len(costs))
+
+
 def latest(p, plan=None, now=None):
-    try:
-        if not p.is_file():
-            raise OSError('not a regular log')
-        # Bound the work per sampling cycle, even for long-running training.
-        with p.open(encoding='utf-8', errors='replace') as f:
-            offset = p.stat().st_size - 8 * 1024 * 1024
-            if offset > 0:
-                f.seek(offset)
-                f.readline()
-            return log_timing(_rows(f), plan or {}, time.time() if now is None else now)
-    except (OSError, ValueError, TypeError, OverflowError):
-        return dict(step=None, loss=None, log_updated_at=None)
+    scan = _LogScan()
+    result, resume = scan.current(p, plan or {}, time.time() if now is None else now)
+    scan.inherit(result, plan or {}, resume)
+    return result
 
 def process_started_at(proc):
     try:
@@ -536,6 +724,8 @@ def _collect_tasks_and_queue(apps: dict[str, str], *, selected_only: bool = Fals
     if not Path('/proc/self').exists():
         raise OSError("task inspection requires Linux /proc")
     tasks={}
+    scan = _LogScan()
+    resumes = {}
     active_evaluations=set()
     lap_root=Path.home()/'lap15_1225'
     queue_root=Path.home()/'nafnet_zero15_20261225'
@@ -599,9 +789,10 @@ def _collect_tasks_and_queue(apps: dict[str, str], *, selected_only: bool = Fals
                 target=task_target(script,args,cwd)
                 plan=schedule(script,args,cwd,folder,target)
                 info=dict(step=None,loss=None)
-                if log: info=latest(log,plan)
-                elif folder and (folder.resolve().is_relative_to(Path.home()) or folder.resolve().is_relative_to('/data/nafnet_ddbe_lap_multiseed_20261218/experiments')):
-                    info=latest(folder/('run.log' if script=='driver.py' else 'updates.jsonl'),plan)
+                if not log and folder and (folder.resolve().is_relative_to(Path.home()) or folder.resolve().is_relative_to('/data/nafnet_ddbe_lap_multiseed_20261218/experiments')):
+                    log=folder/('run.log' if script=='driver.py' else 'updates.jsonl')
+                if log:
+                    info, resumes[name] = scan.current(log, plan, time.time())
                 tasks[name]=dict(name=name,pids=tasks.get(name,{}).get('pids',[]),
                                  target=target,plan=plan,**info)
             if queue_tag:
@@ -617,6 +808,7 @@ def _collect_tasks_and_queue(apps: dict[str, str], *, selected_only: bool = Fals
         except Exception:
             if proc.name in apps: tasks.setdefault('GPU',dict(name='GPU',pids=[],step=None,loss=None))['pids'].append(proc.name)
     for task in tasks.values():
+        scan.inherit(task, task.get('plan', {}), resumes.get(task['name']))
         stopped=task.pop('_stopped', [])
         task['stopped']=bool(stopped and all(stopped))
         starts=task.pop('_process_starts', [])

@@ -9,7 +9,7 @@ import uuid
 from flask import Flask, Response, jsonify, request
 
 from .config import ConfigError
-from .commands import Command
+from .commands import COMMAND_TIMEOUT_MESSAGES, Command, CommandResult
 from .config_edit import apply_config_update, apply_profile_update, editable_fields_payload, preview_config_update, preview_profile_update
 from .control_service import RuntimeControlService
 from .dashboard_page import render_dashboard_page
@@ -25,6 +25,11 @@ def _ensure_auth(runtime: MonitorRuntimeService, write: bool) -> Response | None
 def create_app(runtime: MonitorRuntimeService) -> Flask:
     app = Flask(__name__)
     control = RuntimeControlService(runtime)
+
+    def _command_error(result: CommandResult, status: int) -> Any:
+        if result.code in COMMAND_TIMEOUT_MESSAGES:
+            status = 504
+        return jsonify({"ok": False, "error": result.message, "code": result.code}), status
 
     def _command(name: str, payload: dict[str, object] | None = None, **_: object) -> Command:
         return Command(
@@ -108,6 +113,8 @@ def create_app(runtime: MonitorRuntimeService) -> Flask:
         payload = request.get_json(silent=True) or {}
         command = _command(name="notify.enable" if bool(payload.get("enabled", True)) else "notify.disable")
         result = control.execute(command)
+        if result.code in COMMAND_TIMEOUT_MESSAGES:
+            return _command_error(result, 504)
         return jsonify({"ok": result.ok, "notify_enabled": result.data.get("enabled", False), "code": result.code})
 
     @app.post("/api/low-usage-notify")
@@ -118,6 +125,8 @@ def create_app(runtime: MonitorRuntimeService) -> Flask:
         payload = request.get_json(silent=True) or {}
         command = _command(name="notify.low_usage.enable" if bool(payload.get("enabled", True)) else "notify.low_usage.disable")
         result = control.execute(command)
+        if result.code in COMMAND_TIMEOUT_MESSAGES:
+            return _command_error(result, 504)
         return jsonify({"ok": result.ok, "low_usage_notify_enabled": result.data.get("enabled", False), "code": result.code})
 
     @app.post("/api/gpu-error-mute")
@@ -134,7 +143,7 @@ def create_app(runtime: MonitorRuntimeService) -> Flask:
         )
         result = control.execute(command)
         if not result.ok:
-            return jsonify({"ok": False, "error": result.message, "code": result.code}), 400
+            return _command_error(result, 400)
         muted_gpu_error_ids = result.data.get("muted_gpu_error_ids", [])
         return jsonify({"ok": True, "gpu_id": int(payload["gpu_id"]), "muted": bool(payload.get("muted", True)), "muted_gpu_error_ids": muted_gpu_error_ids})
 
@@ -147,7 +156,7 @@ def create_app(runtime: MonitorRuntimeService) -> Flask:
         command = _command(name="notify.test", payload={"channel": payload.get("channel")}, source="dashboard", actor="dashboard")
         result = control.execute(command)
         if not result.ok:
-            return jsonify({"ok": False, "error": result.message, "code": result.code}), 500
+            return _command_error(result, 500)
         return jsonify({"ok": True, "sent": result.data.get("sent"), "channel": payload.get("channel")})
 
 
@@ -164,7 +173,7 @@ def create_app(runtime: MonitorRuntimeService) -> Flask:
             actor="dashboard",
         )
         result = control.execute(command)
-        return jsonify(result.data if result.ok else {"ok": False, "error": result.message, "code": result.code}), 200 if result.ok else 400
+        return jsonify(result.data) if result.ok else _command_error(result, 400)
 
     @app.post("/api/alert-silence")
     def alert_silence() -> Any:
@@ -179,7 +188,7 @@ def create_app(runtime: MonitorRuntimeService) -> Flask:
             actor="dashboard",
         )
         result = control.execute(command)
-        return jsonify(result.data if result.ok else {"ok": False, "error": result.message, "code": result.code}), 200 if result.ok else 400
+        return jsonify(result.data) if result.ok else _command_error(result, 400)
 
     @app.post("/api/reload-config")
     def reload_config() -> Any:
@@ -187,7 +196,7 @@ def create_app(runtime: MonitorRuntimeService) -> Flask:
         if auth_error is not None:
             return auth_error
         result = control.execute(_command("config.reload"))
-        return jsonify(result.data if result.ok else {"ok": False, "error": result.message, "code": result.code}), 200 if result.ok else 500
+        return jsonify(result.data) if result.ok else _command_error(result, 500)
 
     @app.get("/api/config/editable")
     def config_editable() -> Any:

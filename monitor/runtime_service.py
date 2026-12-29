@@ -8,13 +8,14 @@ import threading
 import time
 from datetime import datetime
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .node_protocol import PROTOCOL_VERSION
 from .collector import CollectorError, GPUCollector
+from .commands import COMMAND_TIMEOUT_MESSAGES, CommandCode
 from .config import AppConfig, load_config
 from .hub_mirror import build_hub_mirror_client
 from .metrics_sink import MetricsSink
@@ -38,11 +39,54 @@ from .state_machine import (
 LOGGER = logging.getLogger("gpu-monitor")
 
 
+class RuntimeCommandTimeout(TimeoutError):
+    def __init__(self, *, started: bool) -> None:
+        self.code = CommandCode.OUTCOME_UNKNOWN if started else CommandCode.TIMEOUT
+        super().__init__(COMMAND_TIMEOUT_MESSAGES[self.code])
+
+
+@dataclass(frozen=True)
+class AlertTarget:
+    key: str
+    active_alert: str | None
+    first_seen: float | None
+    generation: int
+
+
 @dataclass
 class RuntimeCommand:
     action: str
     payload: dict[str, Any]
-    response: queue.Queue[Any]
+    response: queue.Queue[Any] = field(default_factory=lambda: queue.Queue(maxsize=1))
+    deadline: float = field(default_factory=lambda: time.monotonic() + 15)
+    alert_target: AlertTarget | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _started: bool = field(default=False, init=False)
+    _cancelled: bool = field(default=False, init=False)
+
+    def try_start(self) -> bool:
+        # Claiming a command and cancelling a queued command are mutually exclusive.
+        with self._lock:
+            if self._cancelled or self._started:
+                return False
+            if time.monotonic() >= self.deadline:
+                self._cancelled = True
+                self.response.put_nowait(RuntimeCommandTimeout(started=False))
+                return False
+            self._started = True
+            return True
+
+    def wait(self) -> Any:
+        try:
+            result = self.response.get(timeout=max(0.0, self.deadline - time.monotonic()))
+        except queue.Empty:
+            with self._lock:
+                if not self._started:
+                    self._cancelled = True
+                raise RuntimeCommandTimeout(started=self._started) from None
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 class MonitorRuntimeService:
@@ -68,6 +112,8 @@ class MonitorRuntimeService:
         self._last_history_persist_at = 0.0
         self.history_persist_error = ""
         self.event_persist_error = ""
+        self.event_persist_failures = 0
+        self.last_event_persist_failure_at: str | None = None
         self.last_state_name = "INIT"
         self.last_reason = "not started"
         self.last_error = ""
@@ -80,6 +126,7 @@ class MonitorRuntimeService:
         self.silenced_alerts_until: dict[str, float] = {}
         self.silenced_alerts_permanent: set[str] = set()
         self.acknowledged_alerts: set[str] = set()
+        self._alert_generation = 0
         self._load_history()
         self.metrics.up.set(0)
         self.metrics_sink.update({"notify_enabled": self.notify_enabled, "consecutive_failures": 0})
@@ -267,8 +314,11 @@ class MonitorRuntimeService:
 
     def _persist_event(self, payload: dict[str, Any]) -> None:
         error = persist_runtime_event(self._event_log_path, payload, bool(self.config.logging.event_log_path))
-        if error:
+        with self.lock:
             self.event_persist_error = error
+            if error:
+                self.event_persist_failures += 1
+                self.last_event_persist_failure_at = payload.get("ts") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     def start(self) -> None:
         if self.worker and self.worker.is_alive():
@@ -287,21 +337,27 @@ class MonitorRuntimeService:
         self.metrics.up.set(0)
         self._append_event("system", "runtime stopped")
 
-    def _submit_command(self, action: str, payload: dict[str, Any] | None = None, timeout_seconds: int = 15) -> Any:
+    def _alert_target(self, requested: str) -> AlertTarget | None:
+        with self.lock:
+            active = self.state.active_alert
+            key = requested or active
+            if not key:
+                return None
+            return AlertTarget(key, active, self.state.alert_first_seen_at.get(key), self._alert_generation)
+
+    def _submit_command(self, action: str, payload: dict[str, Any] | None = None, timeout_seconds: float = 15) -> Any:
+        command = RuntimeCommand(action, dict(payload or {}), deadline=time.monotonic() + timeout_seconds)
+        if action in {"acknowledge_alert", "silence_alert"}:
+            target = self._alert_target(str(command.payload.get("alert_key") or "").strip())
+            if target is None:
+                return {"ok": False, "error": "alert_key is required"}
+            command.alert_target = target
+            command.payload["alert_key"] = target.key
         if self.worker is None or not self.worker.is_alive():
-            response: queue.Queue[Any] = queue.Queue(maxsize=1)
-            command = RuntimeCommand(action=action, payload=payload or {}, response=response)
             self._execute_command(command)
-            result = response.get(timeout=1)
-            if isinstance(result, Exception):
-                raise result
-            return result
-        response: queue.Queue[Any] = queue.Queue(maxsize=1)
-        self.command_queue.put(RuntimeCommand(action=action, payload=payload or {}, response=response))
-        result = response.get(timeout=timeout_seconds)
-        if isinstance(result, Exception):
-            raise result
-        return result
+        else:
+            self.command_queue.put(command)
+        return command.wait()
 
     def set_notify_enabled(self, enabled: bool) -> bool:
         return bool(self._submit_command("set_notify_enabled", {"enabled": enabled}))
@@ -359,6 +415,8 @@ class MonitorRuntimeService:
                 "notifier_health": notifier_health,
                 "history_persist_error": self.history_persist_error,
                 "event_persist_error": self.event_persist_error,
+                "event_persist_failures": self.event_persist_failures,
+                "last_event_persist_failure_at": self.last_event_persist_failure_at,
                 "config_warnings": self.config.warnings(),
             }
 
@@ -381,7 +439,16 @@ class MonitorRuntimeService:
         return hmac.compare_digest(credential, auth.token)
 
     def _execute_command(self, command: RuntimeCommand) -> None:
+        if not command.try_start():
+            return
         try:
+            if command.action in {"acknowledge_alert", "silence_alert"}:
+                target = command.alert_target
+                if target is None or target != self._alert_target(target.key):
+                    command.response.put({"ok": False, "error": "alert changed before command execution"})
+                    return
+                alert_key = target.key
+
             if command.action == "set_notify_enabled":
                 enabled = bool(command.payload["enabled"])
                 self.notify_enabled = enabled
@@ -432,11 +499,7 @@ class MonitorRuntimeService:
                 return
 
             if command.action == "acknowledge_alert":
-                alert_key = str(command.payload.get("alert_key") or self.state.active_alert or "")
                 silence_minutes = float(command.payload.get("silence_minutes") or 0)
-                if not alert_key:
-                    command.response.put({"ok": False, "error": "alert_key is required"})
-                    return
                 if silence_minutes > 0:
                     self.silenced_alerts_until[alert_key] = time.time() + silence_minutes * 60
                 else:
@@ -446,11 +509,7 @@ class MonitorRuntimeService:
                 return
 
             if command.action == "silence_alert":
-                alert_key = str(command.payload.get("alert_key") or self.state.active_alert or "")
                 mode = str(command.payload.get("mode") or "").strip().lower()
-                if not alert_key:
-                    command.response.put({"ok": False, "error": "alert_key is required"})
-                    return
                 if mode == "1h":
                     self.silenced_alerts_until[alert_key] = time.time() + 3600
                     self.silenced_alerts_permanent.discard(alert_key)
@@ -496,44 +555,74 @@ class MonitorRuntimeService:
             self._append_event("command_error", f"{command.action} failed: {exc}")
             command.response.put(exc)
 
+    def _begin_alert(self, alert_key: str, now: float) -> bool:
+        # Both fresh samples and runtime faults can replace the current incident.
+        previous = self.state.active_alert
+        if previous and previous != alert_key:
+            self._finish_alert(previous)
+        if alert_key == "LOW_USAGE_ALERT" and not self.low_usage_notify_enabled:
+            self._append_event("notify_skip", "low usage notify disabled", {"alert": alert_key})
+            return False
+        with self.lock:
+            self.state.active_alert = alert_key
+            self.state.alert_first_seen_at.setdefault(alert_key, now)
+        return not self._suppressed(alert_key, now)
+
     def _suppressed(self, alert_key: str, now: float) -> bool:
         silenced_until = self.silenced_alerts_until.get(alert_key)
         if silenced_until and silenced_until > now:
             self._append_event("notify_skip", "alert temporarily silenced", {"alert": alert_key})
-            self.state.active_alert = alert_key
             return True
         if silenced_until and silenced_until <= now:
             self.silenced_alerts_until.pop(alert_key, None)
         if alert_key in self.acknowledged_alerts:
             self._append_event("notify_skip", "alert acknowledged", {"alert": alert_key})
-            self.state.active_alert = alert_key
             return True
         if not self.notify_enabled:
             self._append_event("notify_skip", "notify disabled by master switch", {"alert": alert_key})
-            self.state.active_alert = alert_key
             return True
         if alert_key in self.silenced_alerts_permanent:
             self._append_event("notify_skip", "alert permanently silenced", {"alert": alert_key})
-            self.state.active_alert = alert_key
             return True
         return False
 
+    def _deliver_alert(
+        self, alert_key: str, subject: str, body: str, cooldown_seconds: float, now: float,
+    ) -> None:
+        """Apply the global interval once per cycle, with independent channel cooldowns."""
+        if not should_send_by_global_interval(self.state, self.config.alert.min_interval_minutes * 60, now):
+            return
+        escalation = find_escalation(self.config, self.state, alert_key, now)
+        if should_send_with_cooldown(self.state, alert_key, cooldown_seconds, now):
+            try:
+                result = self.notification_service.send(subject, body)
+            except Exception as exc:  # noqa: BLE001
+                label = "runtime_error_alert" if alert_key == "RUNTIME_ERROR_ALERT" else "alert"
+                self.metrics.notify_total.labels(notifier=label, outcome="error").inc()
+                self._append_event("notify_error", str(exc), {"alert": alert_key})
+                LOGGER.warning("Alert notification failed", extra={"event_type": "notify_error", "alert": alert_key})
+            else:
+                mark_alert_sent(self.state, alert_key, now)
+                self.metrics.alert_total.labels(alert_key=alert_key).inc()
+                self.metrics.notify_total.labels(notifier=result.notifier, outcome="success").inc()
+                self._append_event("notify_sent", subject, {"notifier": result.notifier, "alert": alert_key})
+        if escalation is None:
+            return
+        try:
+            result = self.notification_service.send(subject, body, channel_name=escalation.rule.channel)
+        except Exception as exc:  # noqa: BLE001
+            self.metrics.notify_total.labels(notifier="escalation", outcome="error").inc()
+            self._append_event("notify_error", str(exc), {"alert": alert_key, "escalated": True})
+        else:
+            mark_alert_sent(self.state, escalation.key, now)
+            self.metrics.notify_total.labels(notifier=result.notifier, outcome="success").inc()
+            self._append_event("notify_sent", subject, {"notifier": result.notifier, "alert": alert_key, "escalated": True})
+
     def _maybe_send_alert(self, evaluation: EvaluationResult, sample: dict[str, Any], now: float) -> None:
         cooldown_seconds = self.config.alert.cooldown_minutes * 60
-        min_interval_seconds = self.config.alert.min_interval_minutes * 60
         if not evaluation.alert_key:
             return
-        self.state.alert_first_seen_at.setdefault(evaluation.alert_key, now)
-        if self._suppressed(evaluation.alert_key, now):
-            return
-        if evaluation.alert_key == "LOW_USAGE_ALERT" and not self.low_usage_notify_enabled:
-            self._append_event("notify_skip", "low usage notify disabled", {"alert": evaluation.alert_key})
-            return
-        if not should_send_with_cooldown(self.state, evaluation.alert_key, cooldown_seconds, now):
-            self.state.active_alert = evaluation.alert_key
-            return
-        if not should_send_by_global_interval(self.state, min_interval_seconds, now):
-            self.state.active_alert = evaluation.alert_key
+        if not self._begin_alert(evaluation.alert_key, now):
             return
         subject, body = build_alert_message(
             self.config.monitor.instance_name,
@@ -553,29 +642,7 @@ class MonitorRuntimeService:
             body,
             {"instance": self.config.monitor.instance_name, "alert": evaluation.alert_key, "reason": evaluation.reason},
         )
-        try:
-            result = self.notification_service.send(subject, body)
-        except Exception as notify_exc:  # noqa: BLE001
-            self.metrics.notify_total.labels(notifier="alert", outcome="error").inc()
-            self._append_event("notify_error", str(notify_exc), {"alert": evaluation.alert_key})
-            LOGGER.warning("Alert notification failed", extra={"event_type": "notify_error", "alert": evaluation.alert_key})
-            self.state.active_alert = evaluation.alert_key
-            return
-        mark_alert_sent(self.state, evaluation.alert_key, now)
-        self.metrics.alert_total.labels(alert_key=evaluation.alert_key).inc()
-        self.metrics.notify_total.labels(notifier=result.notifier, outcome="success").inc()
-        self._append_event("notify_sent", subject, {"notifier": result.notifier, "alert": evaluation.alert_key})
-        escalation = find_escalation(self.config, self.state, evaluation.alert_key, now)
-        if escalation is not None:
-            try:
-                escalated = self.notification_service.send(subject, body, channel_name=escalation.rule.channel)
-                mark_alert_sent(self.state, escalation.key, now)
-                self.metrics.notify_total.labels(notifier=escalated.notifier, outcome="success").inc()
-                self._append_event("notify_sent", subject, {"notifier": escalated.notifier, "alert": evaluation.alert_key, "escalated": True})
-            except Exception as notify_exc:  # noqa: BLE001
-                self.metrics.notify_total.labels(notifier="escalation", outcome="error").inc()
-                self._append_event("notify_error", str(notify_exc), {"alert": evaluation.alert_key, "escalated": True})
-        self.state.active_alert = evaluation.alert_key
+        self._deliver_alert(evaluation.alert_key, subject, body, cooldown_seconds, now)
 
     def _maybe_send_runtime_error_alert(self, now: float) -> None:
         runtime_error = self.config.alert.runtime_error
@@ -584,17 +651,9 @@ class MonitorRuntimeService:
             return
         if self.consecutive_failures < runtime_error.consecutive_failures:
             return
-        self.state.alert_first_seen_at.setdefault(alert_key, now)
-        if self._suppressed(alert_key, now):
+        if not self._begin_alert(alert_key, now):
             return
         cooldown_seconds = runtime_error.cooldown_minutes * 60
-        min_interval_seconds = self.config.alert.min_interval_minutes * 60
-        if not should_send_with_cooldown(self.state, alert_key, cooldown_seconds, now):
-            self.state.active_alert = alert_key
-            return
-        if not should_send_by_global_interval(self.state, min_interval_seconds, now):
-            self.state.active_alert = alert_key
-            return
         subject = f"[GPU Monitor][{self.config.monitor.instance_name}] {alert_key}"
         body = "\n".join(
             [
@@ -614,34 +673,15 @@ class MonitorRuntimeService:
             body,
             {"instance": self.config.monitor.instance_name, "alert": alert_key, "reason": "runtime cycle failed"},
         )
-        try:
-            result = self.notification_service.send(subject, body)
-        except Exception as notify_exc:  # noqa: BLE001
-            self.metrics.notify_total.labels(notifier="runtime_error_alert", outcome="error").inc()
-            self._append_event("notify_error", str(notify_exc), {"alert": alert_key})
-            LOGGER.warning("Runtime error alert notification failed", extra={"event_type": "notify_error", "alert": alert_key})
-            self.state.active_alert = alert_key
-            return
-        mark_alert_sent(self.state, alert_key, now)
-        self.metrics.alert_total.labels(alert_key=alert_key).inc()
-        self.metrics.notify_total.labels(notifier=result.notifier, outcome="success").inc()
-        self._append_event("notify_sent", subject, {"notifier": result.notifier, "alert": alert_key})
-        escalation = find_escalation(self.config, self.state, alert_key, now)
-        if escalation is not None:
-            try:
-                escalated = self.notification_service.send(subject, body, channel_name=escalation.rule.channel)
-                mark_alert_sent(self.state, escalation.key, now)
-                self.metrics.notify_total.labels(notifier=escalated.notifier, outcome="success").inc()
-                self._append_event("notify_sent", subject, {"notifier": escalated.notifier, "alert": alert_key, "escalated": True})
-            except Exception as notify_exc:  # noqa: BLE001
-                self.metrics.notify_total.labels(notifier="escalation", outcome="error").inc()
-                self._append_event("notify_error", str(notify_exc), {"alert": alert_key, "escalated": True})
-        self.state.active_alert = alert_key
+        self._deliver_alert(alert_key, subject, body, cooldown_seconds, now)
 
     def _finish_alert(self, key: str) -> None:
-        self.acknowledged_alerts.discard(key)
-        self.state.alert_first_seen_at.pop(key, None)
-        self.state.active_alert = None
+        with self.lock:
+            self.acknowledged_alerts.discard(key)
+            self.state.alert_first_seen_at.pop(key, None)
+            self.state.active_alert = None
+            # A repeated key is a new incident even if the wall clock was reset.
+            self._alert_generation += 1
 
     def _maybe_send_recovery(self, sample: dict[str, Any], now: float) -> None:
         previous_alert = self.state.active_alert
@@ -721,8 +761,6 @@ class MonitorRuntimeService:
             self._append_event("state_transition", f"{previous_state_name} -> {evaluation.state_name}", {"from": previous_state_name, "to": evaluation.state_name, "reason": evaluation.reason})
         previous = self.state.active_alert
         if evaluation.alert_key:
-            if previous and previous != evaluation.alert_key:
-                self._finish_alert(previous)
             self._maybe_send_alert(evaluation, sample, now)
         elif previous:
             if previous in {"TRAINING_FAILED_ALERT", "TRAINING_STALLED_ALERT"}:

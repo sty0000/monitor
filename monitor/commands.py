@@ -14,9 +14,16 @@ class CommandCode(str, Enum):
     UNAUTHORIZED = "UNAUTHORIZED"
     NODE_UNREACHABLE = "NODE_UNREACHABLE"
     TIMEOUT = "TIMEOUT"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
 
     def __str__(self) -> str:
         return self.value
+
+
+COMMAND_TIMEOUT_MESSAGES = {
+    CommandCode.TIMEOUT: "command expired before execution and was cancelled",
+    CommandCode.OUTCOME_UNKNOWN: "command outcome unknown. Check status before retrying.",
+}
 
 
 @dataclass(frozen=True)

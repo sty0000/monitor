@@ -12,6 +12,10 @@ Authorization: Bearer <token>
 
 Dashboard 控制包含通知开关、GPU 错误静音、测试通知、ack、silence 和配置 reload。API 契约见 [`../technical/http-interface.md`](../technical/http-interface.md)。
 
+确认或静默请求在排队期间遇到告警切换或同名告警复发时会被拒绝。命令返回 `TIMEOUT` 表示排队超时且已取消。返回 `OUTCOME_UNKNOWN` 表示执行结果未知，先刷新状态再决定是否重试。
+
+启用通知升级后，主通道和升级通道分别判断冷却时间。主通道发送失败或仍在冷却时，到期的升级通道仍可发送。全局最小间隔、通知开关、确认和静默规则对两者都有效。
+
 ## CLI
 
 初始统一 CLI：

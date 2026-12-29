@@ -261,3 +261,124 @@ def test_check_history_file_reports_bad_lines(tmp_path: Path) -> None:
 
     assert by_name["history_file"].status == "warn"
     assert "bad_lines=1" in by_name["history_file"].message
+
+
+@pytest.fixture
+def file_doctor(local_doctor, monkeypatch):
+    monkeypatch.setattr("monitor.config._env_text", lambda name, default: default)
+    monkeypatch.setattr("monitor.config._env_bool", lambda name, default: default)
+    return local_doctor
+
+
+def _check_safe_report(checks):
+    import json
+    from dataclasses import asdict
+
+    serialized = json.dumps([asdict(check) for check in checks], ensure_ascii=False)
+    assert "private-error-detail" not in serialized
+    assert "private-error-detail" not in render_checks(checks)
+    return {check.name: check for check in checks}
+
+
+@pytest.mark.parametrize("failure", ["missing", "permission", "yaml", "field", "encoding"])
+def test_doctor_config_failures_are_safe_and_nonfatal(tmp_path, monkeypatch, file_doctor, failure):
+    path = tmp_path / "config.yaml"
+    if failure == "permission":
+        _write_config(path)
+        _deny_file_read(monkeypatch, path)
+    elif failure == "yaml":
+        path.write_text("dashboard: [private-error-detail, }", encoding="utf-8")
+    elif failure == "field":
+        path.write_text("dashboard:\n  port: private-error-detail\n", encoding="utf-8")
+    elif failure == "encoding":
+        path.write_bytes(b"private-error-detail\xff")
+
+    checks = file_doctor(config_path=path, env_path=tmp_path / "test.env")
+    results = _check_safe_report(checks)
+    assert results["config"].status == ("warn" if failure == "missing" else "error")
+    assert results["config"].hint
+    assert results["platform"].status == "ok"
+    assert "env_file" in results
+
+
+def test_doctor_loads_config_without_metadata_access(tmp_path, monkeypatch, file_doctor):
+    config = tmp_path / "config.yaml"
+    _write_config(config)
+    real_stat = Path.stat
+
+    def deny_config_stat(path, *args, **kwargs):
+        if path == config:
+            raise PermissionError("private-error-detail")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_config_stat)
+    checks = file_doctor(config_path=config, env_path=tmp_path / "test.env")
+    assert _check_safe_report(checks)["config"].status == "ok"
+
+
+@pytest.mark.parametrize("failure,warning", [
+    ("missing_directory", "history_directory"),
+    ("directory_stat", "history_directory"),
+    ("access", "history_directory_writable"),
+    ("missing_file", "history_file"),
+    ("permission", "history_file"),
+    ("encoding", "history_file"),
+    ("rotated", "history_file"),
+    ("replaced", "history_file"),
+    ("file_stat", "history_file"),
+])
+def test_doctor_history_failures_preserve_later_checks(tmp_path, monkeypatch, file_doctor, failure, warning):
+    import json
+    import os
+
+    config = tmp_path / "config.yaml"
+    history = tmp_path / "logs" / "history.jsonl"
+    config.write_text(
+        "dashboard:\n  auth:\n    token: private-error-detail\n"
+        f"history:\n  enabled: true\n  path: {json.dumps(str(history))}\n",
+        encoding="utf-8",
+    )
+    if failure != "missing_directory":
+        history.parent.mkdir()
+        if failure != "missing_file":
+            history.write_bytes(b"\xff" if failure == "encoding" else b'{"ok": true}\n')
+    if failure == "permission":
+        _deny_file_read(monkeypatch, history)
+
+    real_stat = Path.stat
+    real_access = os.access
+    file_stats = []
+
+    def check_stat(path, *args, **kwargs):
+        if path == history.parent and failure == "directory_stat":
+            raise PermissionError("private-error-detail")
+        if path == history:
+            file_stats.append(path)
+            if failure == "file_stat":
+                raise PermissionError("private-error-detail")
+            if failure == "rotated":
+                raise FileNotFoundError("private-error-detail")
+            if failure == "replaced":
+                return real_stat(config, *args, **kwargs)
+        return real_stat(path, *args, **kwargs)
+
+    def check_access(path, *args, **kwargs):
+        if path == history.parent and failure == "access":
+            raise PermissionError("private-error-detail")
+        return real_access(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", check_stat)
+    monkeypatch.setattr(os, "access", check_access)
+    checks = file_doctor(config_path=config, env_path=tmp_path / "test.env")
+    results = _check_safe_report(checks)
+    assert results["config"].status == "ok"
+    assert results[warning].status == "warn"
+    assert results[warning].hint
+    assert "dashboard_port" in results
+    if failure in {"directory_stat", "access"}:
+        assert results["history_file"].status == "ok"
+        assert results["history_file_mtime"].status == "ok"
+        assert file_stats == [history]
+    else:
+        assert results["history_file"].status == "warn"
+        assert "history_file_mtime" not in results

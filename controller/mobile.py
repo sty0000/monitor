@@ -144,6 +144,15 @@ def card(name, node):
                      f'{prefix}墙钟 ETA　{duration(wall)}</p>')
         if wall is not None and task.get('sample_at'):
             parts.append(prefix + '预计完成　' + stamp(task['sample_at'] + wall))
+            history = task.get('validation_history_samples')
+            # Older controllers omit the source, but retain the sample count.
+            avg = task.get('validation_avg_seconds')
+            if (history is None and (task.get('plan') or {}).get('kind') == 'basic'
+                    and task.get('validation_last_step') is None and task.get('validation_last_at') is None
+                    and type(avg) in (float, int) and math.isfinite(avg) and avg > 0):
+                history = task.get('validation_samples')
+            if type(history) is int and history > 0:
+                parts.append(f'<footer>参考同一实验的 {history} 次历史验证</footer>')
     for gpu in node.get('gpus', []):
         parts.append(gpu_row(gpu))
     for d in (node.get('disks') if isinstance(node.get('disks'), list) else []):

@@ -59,6 +59,59 @@ def test_runtime_error_alert_after_consecutive_failures(tmp_path: Path) -> None:
     assert len(notifier.messages) == 1
 
 
+def test_agent_needs_same_gpu_to_cool_before_sending_recovery(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    path = tmp_path / "config.yaml"
+    _write_config(path)
+    runtime = MonitorRuntimeService(path)
+    runtime.state.start_ts = 0
+    runtime.state.armed = True
+    runtime.state.high_temperature_since[0] = 1
+    runtime.notification_service = Mock()
+    runtime.notification_service.get_channel_health.return_value = {}
+    runtime.notification_service.send.return_value.notifier = "fake"
+    runtime.collector = Mock()
+    other = {"index": 1, "temperature_c": 70, "compute_pids": [10], "utilization_gpu": 90}
+    for reading in (89, "missing", None, 70):
+        gpus = [other] if reading == "missing" else [dict(other, index=0, temperature_c=reading), other]
+        runtime.collector.collect_sample.return_value = {"timestamp": "t", "gpus": gpus}
+        runtime._run_cycle()
+        if reading != 70:
+            assert runtime.state.active_alert == "HIGH_TEMPERATURE_ALERT"
+            assert runtime.notification_service.send.call_count == 1
+    assert runtime.state.active_alert is None
+    assert runtime.notification_service.send.call_count == 2
+    assert runtime.events[0]["extra"]["recovered_from"] == "HIGH_TEMPERATURE_ALERT"
+
+
+def test_runtime_fault_replaces_acknowledged_incident_without_carrying_its_ack(tmp_path: Path) -> None:
+    from monitor.state_machine import EvaluationResult
+
+    path = tmp_path / "config.yaml"
+    _write_config(path)
+    runtime = MonitorRuntimeService(path)
+    notifier = CapturingNotificationService()
+    runtime.notification_service = notifier
+    key = "HIGH_TEMPERATURE_ALERT"
+    hot = EvaluationResult(key, key, "hot")
+    sample = {"timestamp": "t", "gpus": []}
+    runtime._maybe_send_alert(hot, sample, 100)
+    runtime.acknowledge_alert(key)
+    runtime.consecutive_failures = 1
+    runtime._maybe_send_runtime_error_alert(200)
+    assert key in runtime.acknowledged_alerts
+    runtime.consecutive_failures = 2
+    runtime._maybe_send_runtime_error_alert(300)
+    assert runtime.state.active_alert == "RUNTIME_ERROR_ALERT"
+    assert key not in runtime.acknowledged_alerts
+    assert key not in runtime.state.alert_first_seen_at
+    runtime._maybe_send_recovery(sample, 400)
+    runtime._maybe_send_alert(hot, sample, 4000)
+    assert runtime.state.alert_first_seen_at[key] == 4000
+    assert key in notifier.messages[-1][0]
+
+
 def test_low_usage_notify_switch_skips_only_low_usage_alert(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
     _write_config(config_path)
@@ -442,6 +495,27 @@ logging:
     health = runtime.get_health()
     assert health["event_persist_error"]
     assert "history" in health["degraded_domains"]
+
+    failed_path = runtime._event_log_path
+    runtime._event_log_path = tmp_path / "events.jsonl"
+    runtime._append_event("unit", "retry")
+    recovered = runtime.get_health()
+    assert not recovered["event_persist_error"]
+    assert "history" not in recovered["degraded_domains"]
+    assert recovered["event_persist_failures"] == health["event_persist_failures"] > 0
+    assert recovered["last_event_persist_failure_at"] == health["last_event_persist_failure_at"]
+    assert recovered["last_event_persist_failure_at"]
+
+    runtime.history_persist_error = "history still unavailable"
+    runtime._append_event("unit", "success")
+    assert "history" in runtime.get_health()["degraded_domains"]
+    runtime.history_persist_error = ""
+    runtime._event_log_path = failed_path
+    runtime._append_event("unit", "fail again")
+    again = runtime.get_health()
+    assert again["event_persist_error"]
+    assert again["event_persist_failures"] == recovered["event_persist_failures"] + 1
+    assert "history" in again["degraded_domains"]
 
 
 def test_recovery_notification_disabled_does_not_send(tmp_path: Path) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -27,6 +28,7 @@ class MonitorState:
     alert_first_seen_at: dict[str, float] = field(default_factory=dict)
     last_alert_sent_at: dict[str, float] = field(default_factory=dict)
     last_any_alert_sent_at: float | None = None
+    high_temperature_confirmed: set[int] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -37,7 +39,7 @@ class EvaluationResult:
 
 
 def should_send_with_cooldown(state: MonitorState, alert_key: str, cooldown_seconds: float, now: float | None = None) -> bool:
-    current = now or time.time()
+    current = time.time() if now is None else now
     last_ts = state.last_alert_sent_at.get(alert_key)
     return last_ts is None or (current - last_ts) >= cooldown_seconds
 
@@ -45,12 +47,12 @@ def should_send_with_cooldown(state: MonitorState, alert_key: str, cooldown_seco
 def should_send_by_global_interval(state: MonitorState, min_interval_seconds: float, now: float | None = None) -> bool:
     if min_interval_seconds <= 0:
         return True
-    current = now or time.time()
+    current = time.time() if now is None else now
     return state.last_any_alert_sent_at is None or (current - state.last_any_alert_sent_at) >= min_interval_seconds
 
 
 def mark_alert_sent(state: MonitorState, alert_key: str, now: float | None = None) -> None:
-    current = now or time.time()
+    current = time.time() if now is None else now
     state.last_alert_sent_at[alert_key] = current
     state.last_any_alert_sent_at = current
 
@@ -113,66 +115,75 @@ def _has_gpu_device_error(gpus: list[dict[str, Any]], config: AppConfig) -> dict
     return None
 
 
-def _is_high_temperature(state: MonitorState, gpus: list[dict[str, Any]], config: AppConfig, current: float) -> dict[str, Any] | None:
+def _high_temperatures(
+    state: MonitorState, gpus: list[dict[str, Any]], config: AppConfig, current: float,
+) -> tuple[dict[int, float], set[int]]:
+    """Track each GPU separately. Missing data breaks a pending timer but cannot prove cooling."""
     threshold = config.threshold.high_temperature_c
     duration_seconds = config.threshold.high_temperature_minutes * 60
-    active_indexes = set()
+    hot: dict[int, float] = {}
 
     for gpu in gpus:
         gpu_index = gpu.get("index")
-        if gpu_index is None:
-            continue
         temperature_c = gpu.get("temperature_c")
-        if temperature_c is None:
-            state.high_temperature_since.pop(gpu_index, None)
+        if (gpu_index is None or type(temperature_c) not in (int, float)
+                or not math.isfinite(temperature_c)):
             continue
         if temperature_c > threshold:
-            active_indexes.add(gpu_index)
-            since = state.high_temperature_since.get(gpu_index)
-            if since is None:
-                state.high_temperature_since[gpu_index] = current
-                since = current
+            hot[gpu_index] = temperature_c
+            since = state.high_temperature_since.setdefault(gpu_index, current)
             if (current - since) >= duration_seconds:
-                return gpu
+                state.high_temperature_confirmed.add(gpu_index)
         else:
-            state.high_temperature_since.pop(gpu_index, None)
+            state.high_temperature_confirmed.discard(gpu_index)
 
-    stale_indexes = [gpu_index for gpu_index in state.high_temperature_since if gpu_index not in active_indexes]
-    for gpu_index in stale_indexes:
-        state.high_temperature_since.pop(gpu_index, None)
-    return None
+    confirmed = state.high_temperature_confirmed
+    for index in state.high_temperature_since.keys() - hot.keys() - confirmed:
+        del state.high_temperature_since[index]
+    return {i: temp for i, temp in hot.items() if i in confirmed}, confirmed - hot.keys()
 
 
 def evaluate_state(config: AppConfig, state: MonitorState, sample: dict[str, Any], now: float | None = None) -> EvaluationResult:
     current = now or time.time()
     warmup_seconds = config.threshold.warmup_minutes * 60
-    idle_seconds = config.threshold.idle_minutes * 60
-    no_process_seconds = config.threshold.no_process_minutes * 60
-    armed_stable_seconds = config.threshold.armed_stable_minutes * 60
-
     gpus = sample.get("gpus", [])
-    all_pids = [pid for gpu in gpus for pid in gpu.get("compute_pids", [])]
-    has_compute = bool(all_pids)
 
     if (current - state.start_ts) < warmup_seconds:
         state.low_usage_since = None
         state.no_process_since = None
         state.armed_since = None
         state.high_temperature_since.clear()
+        state.high_temperature_confirmed.clear()
         return EvaluationResult("WARMUP", None, "still in warmup window")
 
+    hot, missing = _high_temperatures(state, gpus, config, current)
     gpu_error = _has_gpu_device_error(gpus, config)
     if gpu_error is not None:
         details = f"gpu={gpu_error['index']} error={gpu_error['device_error']}"
         return EvaluationResult("GPU_ERROR_ALERT", "GPU_ERROR_ALERT", details)
 
-    high_temperature_gpu = _is_high_temperature(state, gpus, config, current)
-    if high_temperature_gpu is not None:
-        details = (
-            f"gpu={high_temperature_gpu['index']} temp={high_temperature_gpu['temperature_c']}C "
-            f"threshold={config.threshold.high_temperature_c}C duration={config.threshold.high_temperature_minutes}m"
-        )
-        return EvaluationResult("HIGH_TEMPERATURE_ALERT", "HIGH_TEMPERATURE_ALERT", details)
+    details = [f"gpu={index} temp={temp}C" for index, temp in hot.items()]
+    details.extend(f"gpu={index} temp=unknown (high temperature unresolved)" for index in sorted(missing))
+    if hot:
+        details.append(f"threshold={config.threshold.high_temperature_c}C duration={config.threshold.high_temperature_minutes}m")
+        return EvaluationResult("HIGH_TEMPERATURE_ALERT", "HIGH_TEMPERATURE_ALERT", " ".join(details))
+
+    # Unavailable thermometry must not indefinitely mask a real workload fault.
+    workload = _evaluate_workload(config, state, sample, current)
+    if not missing:
+        return workload
+    if workload.alert_key:
+        return EvaluationResult(workload.state_name, workload.alert_key, workload.reason + "; " + " ".join(details))
+    return EvaluationResult("HIGH_TEMPERATURE_ALERT", "HIGH_TEMPERATURE_ALERT", " ".join(details))
+
+
+def _evaluate_workload(config: AppConfig, state: MonitorState, sample: dict[str, Any], current: float) -> EvaluationResult:
+    idle_seconds = config.threshold.idle_minutes * 60
+    no_process_seconds = config.threshold.no_process_minutes * 60
+    armed_stable_seconds = config.threshold.armed_stable_minutes * 60
+    gpus = sample.get("gpus", [])
+    all_pids = [pid for gpu in gpus for pid in gpu.get("compute_pids", [])]
+    has_compute = bool(all_pids)
 
     training_status = (sample.get("training") or {}).get("status")
     if training_status in {"COMPLETED", "FAILED", "SUSPECTED_STALLED"}:

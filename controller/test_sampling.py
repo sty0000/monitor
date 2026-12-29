@@ -45,6 +45,30 @@ class SamplingTests(unittest.TestCase):
             self.assertEqual(notify.call_count,2)
             self.assertIn('已降至 81°C',notify.call_args.args[0])
 
+    def test_temperature_recovery_needs_a_reading_from_the_same_gpu(self):
+        host='Server5090'
+        with patch.dict(watch.state,nodes={},manual_off={}),patch.object(watch,'event') as notify:
+            def sample(cards):
+                watch.update(host,dict(boot='b',tasks=[],gpus=[
+                    [idx,'gpu',temp,98] for idx,temp in cards]))
+                return watch.state['nodes'][host]['alerts']
+            self.assertIn('hot0',sample([('0',89)]))
+            for cards in ([],[('1',60)],[('0',None)]):
+                self.assertIn('温度暂不可用',sample(cards)['hot0'])
+                self.assertEqual(notify.call_count,1)
+            self.assertNotIn('hot0',sample([('0',84)]))
+            self.assertEqual(notify.call_count,2)
+            self.assertIn('已解除 · GPU 0 已降至 84°C',notify.call_args.args[0])
+
+    def test_manual_off_does_not_clear_hot_gpu(self):
+        host='Server5090'
+        with patch.dict(watch.state,nodes={},manual_off={}),patch.object(watch,'event') as notify:
+            watch.update(host,dict(boot='b',tasks=[],gpus=[['0','gpu',89,98]]))
+            watch.state['manual_off'][host]={'at':1000}
+            watch.update(host,dict(error='连接超时',seen=1060))
+            self.assertIn('hot0',watch.state['nodes'][host]['alerts'])
+            self.assertEqual(notify.call_count,1)
+
     def test_slow_host_does_not_delay_other_results(self):
         a,b,c=Future(),Future(),Future()
         s=watch.Sampler(['A','B','C'])

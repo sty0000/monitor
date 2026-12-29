@@ -20,6 +20,10 @@ stop=threading.Event()
 force_hosts: set[str] = set()
 state=dict(nodes={},events=[],pending=[],updated=0,delivery='',delivery_log=[],manual_off={},error='',plans=[],outbox=[],reportStatus='')
 OUTAGE_REMIND_SECONDS=3600
+PENDING_LIMIT=80
+OUTBOX_LIMIT=36
+WECOM_PREFIX='集群监控\n'
+WECOM_BODY_BYTES=1980-len(WECOM_PREFIX.encode('utf-8'))
 phone_status = dict(message='本机只读预览，未自动发布', link='')
 
 
@@ -45,10 +49,20 @@ def sample(h, manual_off=False):
 
 
 def event(msg, *, deliver=True):
-    line=time.strftime('%m-%d %H:%M ')+msg
-    state['events']=[line]+state['events'][:149]
-    if deliver and enabled():
-        state['pending']=(state['pending']+[line])[-80:]
+    stamp=time.strftime('%m-%d %H:%M ')
+    line=stamp+msg
+    with lock:
+        if deliver and enabled():
+            if len(state['pending'])>=PENDING_LIMIT:
+                # Never evict the head while an earlier page is awaiting an ACK.
+                err='告警队列已满，本条未入队'
+                logging.warning(err)
+                state['delivery']=err
+                record_delivery('alert',1,line,err)
+                line=stamp+err+' · '+msg
+            else:
+                state['pending'].append(line)
+        state['events']=[line]+state['events'][:149]
 
 
 def controller_owns(node, key):
@@ -208,9 +222,17 @@ def track(t, stat, now, boot):
     t.update(rolling_window_seconds=span,sample_at=now)
     if stat['stopped']:
         return stat
-    if roll and now-(t.get('log_updated_at') or roll['end'])>max(180, t.get('validation_avg_seconds',0)+180):
-        t['timing_stale']=True
-        return stat
+    # A validation estimate only buys time at an unfinished validation.
+    # A stale log must not regain an ETA via the fallback poll series.
+    updated=sources.number(t.get('log_updated_at'))
+    if updated is None and roll:
+        updated=roll['end']
+    if updated is not None and now-updated>180:
+        pending=t.get('target') and step<=t['target'] and scheduled_counts(t)[2]
+        grace=sources.number(t.get('validation_avg_seconds')) if pending else None
+        if not grace or now-updated>180+grace:
+            t['timing_stale']=True
+            return stat
     rate=compute/delta if span>=900 and delta>0 and compute>0 else None
     forecast(t,now,rate)
     return stat
@@ -249,7 +271,7 @@ def update(h,v):
         else:
             v={**prev,**v,'manual_off':False}
             flags['offline']='监控连接中断，请检查映射或主机'
-            flags.update({k:a for k,a in old.items() if k!='offline'})
+        flags.update({k:a for k,a in old.items() if k!='offline'})
     else:
         v['manual_off']=False
         if manual:
@@ -260,26 +282,27 @@ def update(h,v):
             v['agent_low_usage'] = prev.get('agent_low_usage', True)
         if prev.get('boot') and v.get('boot') and prev['boot']!=v['boot']: event(h+' 检测到重启')
         if not v['gpus']: flags['smi']='GPU 数据缺失'
-        temps={'hot'+g[0]:g[2] for g in v['gpus']}
+        temps={'hot'+g[0]:sources.number(g[2]) for g in v['gpus']}
         for key,temp in temps.items():
             if temp is not None and temp>=85:
                 flags[key]=f'GPU {key[3:]} 高温 {temp}°C'
-        if h=='Server5090DV2':
-            continuous=(not prev.get('error') and prev.get('boot')==v['boot']
-                        and 0<now-prev.get('seen',0)<=120)
-            for key in old:
-                if not key.startswith('hot') or key in flags: continue
-                temp=temps.get(key)
-                label='GPU '+key[3:]
-                if temp is None:
-                    flags[key]=label+' 高温未解除，温度暂不可用'
-                    continue
+        continuous=(h=='Server5090DV2' and not prev.get('error') and prev.get('boot')==v.get('boot')
+                    and 0<now-(prev.get('seen') or 0)<=120)
+        for key in old:
+            if not key.startswith('hot') or key in flags: continue
+            temp=temps.get(key)
+            label='GPU '+key[3:]
+            if temp is None:
+                flags[key]=label+' 高温未解除，温度暂不可用'
+            elif h=='Server5090DV2':
                 if temp<=82:
                     cool[key]=1+(prev.get('cool',{}).get(key,0) if continuous else 0)
                 if cool.get(key,0)>=3:
                     recovered[key]=f'{label} 已降至 {temp}°C，连续 3 次 ≤82°C'
                 else:
                     flags[key]=f'{label} 高温未解除，当前 {temp}°C，恢复计数 {cool.get(key,0)}/3'
+            else:
+                recovered[key]=f'{label} 已降至 {temp}°C'
         for fs in v.get('fan_services') or []:
             if fs.get('expected') and fs.get('state')!='active':
                 flags['fan:'+fs['unit']]=f"风扇服务失效（{fs['unit']}: {fs.get('state','unknown')}）"
@@ -361,9 +384,11 @@ def keytext(raw):
     return raw
 
 def push(key,body):
+    if len(body.encode('utf-8'))>WECOM_BODY_BYTES:
+        return '企业微信消息过长，未发送'
     conn=http.client.HTTPSConnection('qyapi.weixin.qq.com',timeout=9)
     try:
-        data=json.dumps(dict(msgtype='text',text=dict(content=('集群监控\n'+body).encode()[:1980].decode(errors='ignore')))).encode()
+        data=json.dumps(dict(msgtype='text',text=dict(content=WECOM_PREFIX+body))).encode()
         conn.request('POST','/cgi-bin/webhook/send?key='+key,data,{'Content-Type':'application/json'})
         r=conn.getresponse()
         code=int(json.loads(r.read(8192))['errcode'])
@@ -375,7 +400,7 @@ def append_eta_history(nodes, updated):
     """One snapshot per fresh training observation, local monthly JSONL."""
     fields = ('name process_started_at stage step target remaining_updates '
               'log_updated_at rolling_window_seconds seconds_per_update '
-              'remaining_validations validation_avg_seconds validation_samples '
+              'remaining_validations validation_avg_seconds validation_samples validation_history_samples '
               'remaining_saves save_avg_seconds save_samples active_seconds '
               'paused_seconds unknown_seconds validation_seconds saving_seconds '
               'compute_eta_seconds validation_eta_seconds save_eta_seconds '
@@ -539,6 +564,46 @@ def compact_alerts(lines):
                 other.append('监控连接'+kind+' · '+hosts)
     return '\n'.join(other)
 
+def _shorten_message(body):
+    """Keep the source and the conclusion when one item exceeds the wire limit."""
+    raw=body.encode('utf-8')
+    if len(raw)<=WECOM_BODY_BYTES: return body
+    marker='…（正文过长，已省略中段）…'
+    half=(WECOM_BODY_BYTES-len(marker.encode('utf-8')))//2
+    return raw[:half].decode(errors='ignore')+marker+raw[-half:].decode(errors='ignore')
+
+def _alert_pages(batch):
+    """Yield the exact queue prefix represented by each compacted message."""
+    lines=[]
+    for line in batch:
+        if lines and len(compact_alerts(lines+[line]).encode('utf-8'))>WECOM_BODY_BYTES:
+            yield lines,_shorten_message(compact_alerts(lines))
+            lines=[]
+        lines.append(line)
+    if lines:
+        yield lines,_shorten_message(compact_alerts(lines))
+
+def _deliver_pages(key,encrypted,queue_name,queue,pages):
+    is_alert=queue_name=='pending'
+    def current(lines):
+        return (state[queue_name] is queue and queue[:len(lines)]==lines
+                and enabled() and KEY.read_bytes()==encrypted)
+
+    for lines,body in pages:
+        with lock:
+            if not current(lines): break
+        err=push(key,body)
+        with lock:
+            if not current(lines): break
+            if is_alert:
+                state['delivery']=err or '最近推送成功 '+time.strftime('%H:%M')
+            else:
+                state['reportStatus']=time.strftime('%m-%d %H:%M ')+(err or '状态报告已发送')
+            record_delivery('alert' if is_alert else 'report',len(lines),body,err)
+            if not err: del queue[:len(lines)]
+            save()
+        if err: break
+
 def poll():
     threading.Thread(target=watchdog,daemon=True).start()
     if not stop.wait(20):
@@ -547,42 +612,32 @@ def poll():
             try:
                 with lock:
                     state['error']=''
+                    outbox=state['outbox']
                     if enabled():
                         for p in state['plans']:
-                            state['outbox'].extend(reports.schedule(p,snapshot_nodes(state['nodes'],time.time()),state['updated']))
-                        state['outbox']=state['outbox'][-36:]
+                            outbox.extend(reports.schedule(p,snapshot_nodes(state['nodes'],time.time()),state['updated']))
+                        if len(outbox)>OUTBOX_LIMIT:
+                            dropped=len(outbox)-OUTBOX_LIMIT
+                            err=f'报告队列已满，最早 {dropped} 页未发送'
+                            logging.warning(err)
+                            event(err,deliver=False)
+                            record_delivery('report',dropped,outbox[0],err)
+                            del outbox[:dropped]
                     save()
-                    batch=state['pending'][:5]
+                    pending=state['pending']
+                    batch=pending[:5]
                     if batch and all(_is_link_alert(x) for x in batch):
-                        for line in state['pending'][5:24]:
+                        for line in pending[5:24]:
                             if not _is_link_alert(line): break
                             batch.append(line)
-                    pages=state['outbox'][:6]
+                    pages=outbox[:6]
                     encrypted=KEY.read_bytes() if (batch or pages) and enabled() else None
                 if encrypted:
                     import win32crypt
                     key=win32crypt.CryptUnprotectData(encrypted,None,None,None,1)[1].decode()
-                if encrypted and batch:
-                    body=compact_alerts(batch)
-                    err=push(key,body)
-                    with lock:
-                        if enabled() and KEY.read_bytes()==encrypted:
-                            state['delivery']=err or '最近推送成功 '+time.strftime('%H:%M')
-                            record_delivery('alert',len(batch),body,err)
-                            if not err: state['pending']=state['pending'][len(batch):]
-                            save()
-                if encrypted:
-                    for page in pages:
-                        with lock:
-                            if not enabled() or KEY.read_bytes()!=encrypted or state['outbox'][:1]!=[page]: break
-                        err=push(key,page)
-                        with lock:
-                            if state['outbox'][:1]!=[page]: break
-                            state['reportStatus']=time.strftime('%m-%d %H:%M ')+(err or '状态报告已发送')
-                            record_delivery('report',1,page,err)
-                            if not err: state['outbox'].pop(0)
-                            save()
-                        if err: break
+                    _deliver_pages(key,encrypted,'pending',pending,_alert_pages(batch))
+                    _deliver_pages(key,encrypted,'outbox',outbox,
+                                   (([page],_shorten_message(page)) for page in pages))
             except Exception:
                 logging.exception('poll')
                 state['error']='采集或本地存储异常，请检查后台日志'
