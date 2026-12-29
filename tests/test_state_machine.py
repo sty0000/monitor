@@ -1,5 +1,7 @@
 import time
 
+import pytest
+
 from monitor.config import AppConfig, DashboardAuthConfig, DashboardConfig
 from monitor.state_machine import (
     MonitorState,
@@ -132,6 +134,71 @@ def test_state_machine_high_temperature_recovers_when_back_to_normal() -> None:
 
     recovered = evaluate_state(config, state, cool_sample, now=now + (config.threshold.high_temperature_minutes * 60) + 2)
     assert recovered.state_name == "WAITING_ACTIVE"
+
+
+def test_hot_gpus_require_independent_valid_cooling_readings() -> None:
+    config = _config()
+    state = MonitorState(start_ts=0)
+    both = {"gpus": [{"index": 0, "temperature_c": 89}, {"index": 1, "temperature_c": 90}]}
+    evaluate_state(config, state, both, now=1000)
+    result = evaluate_state(config, state, both, now=1200)
+    assert "gpu=0 temp=89C" in result.reason and "gpu=1 temp=90C" in result.reason
+    assert state.high_temperature_confirmed == {0, 1}
+    mixed = evaluate_state(config, state, {"gpus": [both["gpus"][1]]}, now=1201)
+    assert "gpu=0 temp=unknown" in mixed.reason and "gpu=1 temp=90C" in mixed.reason
+    cooled = {"gpus": [{"index": 1, "temperature_c": 70}]}
+    missing = evaluate_state(config, state, cooled, now=1202)
+    assert missing.alert_key == "HIGH_TEMPERATURE_ALERT"
+    assert "gpu=0 temp=unknown" in missing.reason and "gpu=1" not in missing.reason
+    assert state.high_temperature_confirmed == {0}
+    assert evaluate_state(config, state, {"gpus": []}, now=1203).alert_key == "HIGH_TEMPERATURE_ALERT"
+    recovered = evaluate_state(config, state, {"gpus": [{"index": 0, "temperature_c": 85}]}, now=1204)
+    assert recovered.alert_key is None
+    assert not state.high_temperature_since and not state.high_temperature_confirmed
+
+
+@pytest.mark.parametrize("invalid", [None, float("nan"), float("inf"), float("-inf"), "N/A", False])
+def test_invalid_temperature_cannot_confirm_or_clear_high_temperature(invalid) -> None:
+    config = _config()
+    state = MonitorState(start_ts=0)
+    hot = {"gpus": [{"index": 0, "temperature_c": 90}]}
+    missing = {"gpus": [{"index": 0, "temperature_c": invalid}]}
+    evaluate_state(config, state, hot, now=1000)
+    assert evaluate_state(config, state, missing, now=1200).alert_key is None
+    assert not state.high_temperature_since
+    assert evaluate_state(config, state, hot, now=1201).alert_key is None
+    assert evaluate_state(config, state, hot, now=1400).alert_key == "HIGH_TEMPERATURE_ALERT"
+    unknown = evaluate_state(config, state, missing, now=1401)
+    assert unknown.alert_key == "HIGH_TEMPERATURE_ALERT"
+    assert "gpu=0 temp=unknown" in unknown.reason
+
+
+def test_gpu_fault_keeps_priority_and_interrupts_unconfirmed_hot_timer() -> None:
+    config = _config()
+    state = MonitorState(start_ts=0)
+    hot = {"gpus": [{"index": 0, "temperature_c": 90}]}
+    fault = {"gpus": [{"index": 1, "device_error": "reset required"}]}
+    evaluate_state(config, state, hot, now=1000)
+    assert evaluate_state(config, state, fault, now=1200).alert_key == "GPU_ERROR_ALERT"
+    assert evaluate_state(config, state, hot, now=1201).alert_key is None
+    assert evaluate_state(config, state, hot, now=1400).alert_key == "HIGH_TEMPERATURE_ALERT"
+    assert evaluate_state(config, state, fault, now=1401).alert_key == "GPU_ERROR_ALERT"
+    assert evaluate_state(config, state, {"gpus": []}, now=1402).alert_key == "HIGH_TEMPERATURE_ALERT"
+
+
+def test_missing_temperature_never_masks_workload_faults() -> None:
+    config = _config()
+    state = MonitorState(start_ts=0, armed=True)
+    hot = {"gpus": [{"index": 0, "temperature_c": 90, "compute_pids": [1]}]}
+    evaluate_state(config, state, hot, now=1000)
+    assert evaluate_state(config, state, hot, now=1200).alert_key == "HIGH_TEMPERATURE_ALERT"
+    missing = {"gpus": [{"index": 0, "compute_pids": []}]}
+    assert evaluate_state(config, state, missing, now=1201).alert_key == "HIGH_TEMPERATURE_ALERT"
+    assert evaluate_state(config, state, missing, now=1600).alert_key == "NO_PROCESS_ALERT"
+    for status, alert in (("FAILED", "TRAINING_FAILED_ALERT"), ("SUSPECTED_STALLED", "TRAINING_STALLED_ALERT")):
+        result = evaluate_state(config, state, dict(missing, training={"status": status}), now=1601)
+        assert result.alert_key == alert and "gpu=0 temp=unknown" in result.reason
+    assert evaluate_state(config, state, missing, now=1602).alert_key == "HIGH_TEMPERATURE_ALERT"
 
 
 

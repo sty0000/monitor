@@ -221,6 +221,9 @@ def _task(raw: dict) -> dict:
                "validation_samples save_samples validation_last_seconds save_last_seconds "
                "queue_tag")
     result = {k: raw[k] for k in allowed.split() if k in raw}
+    history = raw.get("validation_history_samples")
+    if type(history) is int and history > 0 and history == raw.get("validation_samples"):
+        result["validation_history_samples"] = history
     plan = raw.get("plan") or {}
     keys = ("kind unit combined val_after val_every final_val save_every save_at "
             "save_on_val estimate_save").split()

@@ -152,6 +152,33 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(t['compute_eta_seconds'], 37500)
             self.assertEqual(t['wall_eta_seconds'], 37500+overhead)
 
+    def test_stale_log_gets_grace_only_for_pending_validation(self):
+        now = 10000
+        for step, completed, age, stale in [
+            (444360, 0, 180, False), (444360, 0, 181, True), (444360, 0, 600, True),
+            (480000, 0, 600, False), (480000, 0, 813, True), (480000, 1, 600, True),
+            (800000, 1, 600, False), (800000, 2, 600, True),
+        ]:
+            with self.subTest(step=step, completed=completed, age=age):
+                t = dict(step=step, target=800000, log_updated_at=now-age,
+                         rolling=dict(start=now-age-1800, end=now-age, units=800, seconds=1800),
+                         plan=dict(kind='basic', val_every=80000, final_val=True),
+                         validation_avg_seconds=632.5726, validation_at_step=completed)
+                if not completed:
+                    t.update(validation_history_samples=5, validation_samples=5)
+                watch.track(t, {}, now, 'boot')
+                self.assertEqual(t.get('timing_stale', False), stale)
+                self.assertEqual('wall_eta_seconds' in t, not stale)
+
+    def test_stale_log_does_not_fall_back_to_poll_speed(self):
+        stats = {}
+        for i in range(21):
+            task = dict(step=100 + min(i, 10), target=200, plan=dict(kind='json'),
+                        log_updated_at=1000 + min(i, 10)*60)
+            stats = watch.track(task, stats, 1000 + i*60, 'boot')
+        self.assertTrue(task.get('timing_stale'))
+        self.assertNotIn('wall_eta_seconds', task)
+
     def test_track_rollover_pause_and_long_window(self):
         plan = dict(kind='json')
         rows = [('train', 1000+i*10, i, {'loss': .1, 'seconds': 10}) for i in range(250)]

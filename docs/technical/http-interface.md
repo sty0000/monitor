@@ -23,6 +23,8 @@
 
 `/api/history` supports the existing `limit`, `since`/`from`, `gpu`, `state`, `bucket`, `metric`, and `agg` query parameters. Invalid numeric or aggregation values return HTTP `400` with the standard error envelope.
 
+`/api/health` clears `event_persist_error` on the next successful event write. A separate `history_persist_error` keeps the history domain degraded. `event_persist_failures` and `last_event_persist_failure_at` retain the failure count and last UTC timestamp for this process.
+
 ## Dashboard write/config endpoints
 
 All require write authorization:
@@ -39,6 +41,8 @@ All require write authorization:
 - `POST /api/config/apply`
 - `POST /api/config/profile-preview`
 - `POST /api/config/profile-apply`
+
+Queued runtime commands that expire before starting return HTTP `504` with `code: TIMEOUT` and are cancelled. Once execution has begun, a wait timeout returns `code: OUTCOME_UNKNOWN`. Check status before retrying. The Hub also reports an unknown outcome when its connection times out during ack or silence. A queued ack or silence is rejected if its alert changes before execution.
 
 Configuration writes use the existing allowlist, preview-before-apply, backup, reload and rollback behavior. Tokens, webhook URLs, service paths, arbitrary paths and arbitrary commands are not editable through these routes.
 

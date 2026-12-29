@@ -49,6 +49,41 @@ class GPUDisplay(unittest.TestCase):
         self.assertNotIn('预计完成', html)
         self.assertIn('计算 ETA　待估算', html)
 
+    def eta_tasks(self):
+        task = dict(name='training', plan=dict(kind='basic'), sample_at=time.time(), compute_eta_seconds=600,
+                    wall_eta_seconds=720, remaining_validations=2, validation_avg_seconds=60,
+                    validation_eta_seconds=120)
+        legacy = dict(task, validation_samples=5)
+        resumed = dict(task, validation_history_samples=5)
+        return [resumed, legacy, dict(task, validation_samples=1, validation_last_step=100),
+                dict(legacy, validation_last_at=time.time()), dict(legacy, plan=dict(kind='driver')),
+                dict(legacy, validation_avg_seconds=None), dict(legacy, validation_samples=0),
+                dict(resumed, timing_stale=True), dict(resumed, eta_incomplete=['save']),
+                dict(task, validation_history_samples='<img>')]
+
+    def check_eta_source(self, cards):
+        for card in cards[:2]:
+            self.assertIn('参考同一实验的 5 次历史验证', card)
+        for card in cards[:3]:
+            self.assertIn('12分', card)
+            self.assertIn('预计完成', card)
+        for card in cards[2:]:
+            self.assertNotIn('历史验证', card)
+            self.assertNotIn('<img>', card)
+
+    def test_phone_eta_source(self):
+        self.check_eta_source([mobile.card('server', dict(seen=time.time(), tasks=[task]))
+                               for task in self.eta_tasks()])
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js unavailable')
+    def test_desktop_eta_source(self):
+        script = Path(__file__).with_name('index.html').read_text(encoding='utf-8').split('<script>')[1]
+        js = (script[script.index('const $='):script.index('let mode=')] +
+              script[script.index('const duration=s=>'):script.index('function plot(')] +
+              'const data={updated:Date.now()/1000}; const tasks=' + json.dumps(self.eta_tasks()) +
+              '; console.log(JSON.stringify(tasks.map(t=>taskHtml(t,false,[]))))')
+        self.check_eta_source(json.loads(subprocess.check_output(['node', '-'], input=js.encode())))
+
     def test_validation_hint(self):
         now = time.time()
         task = dict(name='driver.py · l0000_s42', pids=list(range(4)), step=3700, target=100000,

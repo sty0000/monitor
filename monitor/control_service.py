@@ -2,9 +2,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from .commands import Command, CommandCode, CommandResult
+from .commands import COMMAND_TIMEOUT_MESSAGES, Command, CommandCode, CommandResult
 
-from .runtime_service import MonitorRuntimeService
+from .runtime_service import MonitorRuntimeService, RuntimeCommandTimeout
 from .snapshot_store import SnapshotStore
 
 
@@ -72,6 +72,8 @@ class RuntimeControlService:
             if isinstance(data, dict) and data.get("ok") is False:
                 return self._record(command, CommandResult(False, "COMMAND_REJECTED", str(data.get("error") or command.name), command.request_id, data))
             return self._record(command, CommandResult(True, "OK", f"command completed: {command.name}", command.request_id, data))
+        except RuntimeCommandTimeout as exc:
+            return self._record(command, CommandResult(False, exc.code, str(exc), command.request_id))
         except (KeyError, TypeError, ValueError) as exc:
             return self._record(command, CommandResult(False, "INVALID_COMMAND", str(exc), command.request_id))
         except Exception as exc:  # noqa: BLE001
@@ -96,6 +98,11 @@ class HubControlService:
             sender=command.actor,
             source=command.source,
         )
+        node_result = result.get("result")
+        if not result.get("ok") and isinstance(node_result, dict):
+            code = node_result.get("code")
+            if isinstance(code, str) and code in COMMAND_TIMEOUT_MESSAGES:
+                return CommandResult(False, code, COMMAND_TIMEOUT_MESSAGES[code], command.request_id, result)
         return CommandResult(
             bool(result.get("ok")),
             "OK" if result.get("ok") else "COMMAND_FAILED",

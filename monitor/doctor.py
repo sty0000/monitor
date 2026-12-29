@@ -4,6 +4,7 @@ import argparse
 import json
 import warnings
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .collector import GPUCollector
-from .config import ConfigError, PlatformConfig, load_config
+from .config import PlatformConfig, load_config
 
 
 @dataclass(frozen=True)
@@ -91,10 +92,10 @@ def _http_json(url: str, token: str = "", method: str = "GET", timeout_seconds: 
             parsed = json.loads(body) if body else None
             return 200 <= response.status < 300, f"HTTP {response.status}", parsed
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        return False, f"HTTP {exc.code}: {body[:200]}", None
+        with exc:
+            return False, f"HTTP {exc.code}", None
     except Exception as exc:  # noqa: BLE001
-        return False, str(exc), None
+        return False, type(exc).__name__, None
 
 
 
@@ -108,10 +109,10 @@ def _http_status(url: str, token: str = "", timeout_seconds: float = 3.0) -> tup
             response.read(256)
             return 200 <= response.status < 300, f"HTTP {response.status}"
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        return False, f"HTTP {exc.code}: {body[:200]}"
+        with exc:
+            return False, f"HTTP {exc.code}"
     except Exception as exc:  # noqa: BLE001
-        return False, str(exc)
+        return False, type(exc).__name__
 
 
 
@@ -131,15 +132,24 @@ def _first_service_value(values: dict[str, list[str]], key: str) -> str:
     return items[-1] if items else ""
 
 
-def _extract_execstart_parts(execstart: str) -> tuple[str, str]:
-    parts = execstart.split()
-    python_path = parts[0] if parts else ""
+def _extract_execstart_parts(execstart: str) -> tuple[bool, str, str]:
+    """Inspect tokens locally. Only the check outcomes may enter a report."""
+    try:
+        parts = shlex.split(execstart, posix=os.name != "nt")
+    except ValueError:
+        return False, "", ""
+    if os.name == "nt":
+        parts = [s.strip("\"'") for s in parts]
+    module = any(a == "-m" and b == "monitor.dashboard" for a, b in zip(parts, parts[1:]))
     config_path = ""
     for index, part in enumerate(parts):
         if part == "--config" and index + 1 < len(parts):
             config_path = parts[index + 1]
             break
-    return python_path, config_path
+        if part.startswith("--config="):
+            config_path = part.partition("=")[2]
+            break
+    return module, parts[0] if parts else "", config_path
 
 
 def _parse_systemctl_show(output: str) -> dict[str, str]:
@@ -155,11 +165,12 @@ def _parse_systemctl_show(output: str) -> dict[str, str]:
 def check_systemd_runtime(service_name: str, service_file: Path) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
     ok_active, active_output = _run_command(["systemctl", "is-active", service_name], timeout_seconds=5)
-    checks.append(_check("systemd_active", "ok" if ok_active else "warn", active_output or f"{service_name} inactive", f"运行 sudo systemctl status {service_name} --no-pager" if not ok_active else ""))
+    state = active_output if active_output in {"active", "inactive", "activating", "deactivating", "failed", "reloading", "unknown"} else "state unavailable"
+    checks.append(_check("systemd_active", "ok" if ok_active else "warn", state, f"运行 sudo systemctl status {service_name} --no-pager" if not ok_active else ""))
 
-    ok_show, show_output = _run_command(["systemctl", "show", service_name, "--property=MainPID,ExecMainStatus,Result,FragmentPath,WorkingDirectory,User,Group,ExecStart,EnvironmentFiles"], timeout_seconds=5)
+    ok_show, show_output = _run_command(["systemctl", "show", service_name, "--property=MainPID,ExecMainStatus,Result,FragmentPath,WorkingDirectory,User,Group"], timeout_seconds=5)
     if not ok_show:
-        checks.append(_check("systemd_show", "warn", show_output or "systemctl show failed", "确认 systemd 可用，或使用 --skip-systemd-checks 跳过"))
+        checks.append(_check("systemd_show", "warn", "systemctl show failed", "确认 systemd 可用，或使用 --skip-systemd-checks 跳过"))
         return checks
 
     values = _parse_systemctl_show(show_output)
@@ -201,41 +212,64 @@ def check_history_file(config: Any) -> list[DoctorCheck]:
     if config is None or not config.history.enabled:
         return [_check("history", "ok", "disabled")]
     path = Path(config.history.path)
-    directory = path.parent if str(path.parent) else Path(".")
-    checks.append(_check("history_directory", "ok" if directory.exists() else "warn", str(directory), "启动后会尝试创建目录；如失败请检查权限" if not directory.exists() else ""))
-    if directory.exists():
-        writable = os.access(directory, os.W_OK)
+    directory = path.parent
+    try:
+        available = directory.is_dir()
+    except (OSError, ValueError):
+        available = False
+    checks.append(_check("history_directory", "ok" if available else "warn", str(directory),
+                         "" if available else "确认 history 目录存在且当前用户可访问"))
+    if available:
+        try:
+            writable = os.access(directory, os.W_OK)
+        except (OSError, ValueError):
+            writable = False
         checks.append(_check("history_directory_writable", "ok" if writable else "warn", str(directory), "确认 systemd User 可写 history 目录" if not writable else ""))
-    if not path.exists():
-        checks.append(_check("history_file", "warn", f"{path} not found", "服务首次写入后会创建；如果长期不存在请检查日志"))
-        return checks
     bad_lines = 0
     total_lines = 0
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if not line.strip():
-            continue
-        total_lines += 1
-        try:
-            json.loads(line)
-        except json.JSONDecodeError:
-            bad_lines += 1
-    size_mb = path.stat().st_size / 1024 / 1024
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                total_lines += 1
+                try:
+                    json.loads(line)
+                except (ValueError, RecursionError):
+                    bad_lines += 1
+            # Compare the open file to the current path before reporting its size and mtime.
+            metadata = os.fstat(handle.fileno())
+            if not os.path.samestat(metadata, path.stat()):
+                checks.append(_check("history_file", "warn", "file changed during check", "等待 history 文件轮转完成后重试"))
+                return checks
+    except FileNotFoundError:
+        checks.append(_check("history_file", "warn", f"{path} not found", "首次写入或文件轮转后重试，若仍缺失请检查服务日志"))
+        return checks
+    except (OSError, ValueError):
+        checks.append(_check("history_file", "warn", f"{path} unreadable", "检查 history 文件路径、读取权限和 UTF-8 编码"))
+        return checks
+    size_mb = metadata.st_size / 1024 / 1024
     checks.append(_check("history_file", "ok" if bad_lines == 0 else "warn", f"lines={total_lines} bad_lines={bad_lines} size_mb={size_mb:.2f}", "存在坏行时 monitor 会跳过，但建议检查磁盘/写入中断" if bad_lines else ""))
-    checks.append(_check("history_file_mtime", "ok", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(path.stat().st_mtime))))
+    try:
+        modified = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(metadata.st_mtime))
+    except (OSError, OverflowError, ValueError):
+        checks.append(_check("history_file_mtime", "warn", "invalid timestamp", "检查系统时间和 history 文件修改时间"))
+    else:
+        checks.append(_check("history_file_mtime", "ok", modified))
     return checks
 
 
 def _safe_exists(path: Path) -> bool:
     try:
         return path.exists()
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
 def _safe_is_dir(path: Path) -> bool:
     try:
         return path.is_dir()
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -262,18 +296,24 @@ def check_systemd_service_file(service_file: Path, env_path: Path) -> list[Docto
         checks.append(_check("service_working_directory", "warn", "WorkingDirectory not set", "建议设置为 monitor 项目根目录"))
 
     execstart = _first_service_value(values, "ExecStart")
-    python_path, config_from_exec = _extract_execstart_parts(execstart)
     if not execstart:
         checks.append(_check("service_execstart", "error", "ExecStart not set", "service 必须设置 ExecStart"))
     else:
-        contains_module = "-m monitor.dashboard" in execstart
-        checks.append(_check("service_execstart", "ok" if contains_module else "warn", execstart, "ExecStart 应包含 -m monitor.dashboard" if not contains_module else ""))
-        if python_path:
-            python_exists = _safe_exists(Path(python_path))
-            checks.append(_check("service_execstart_python", "ok" if python_exists else "warn", python_path, "检查 Conda/venv Python 路径；可用当前 sys.executable 重新生成 service" if not python_exists else ""))
-        if config_from_exec:
-            config_exists = _safe_exists(Path(config_from_exec))
-            checks.append(_check("service_execstart_config", "ok" if config_exists else "warn", config_from_exec, "检查 --config 指向的 config.yaml 是否存在" if not config_exists else ""))
+        module, python_path, config_from_exec = _extract_execstart_parts(execstart)
+        checks.append(_check(
+            "service_execstart", "ok" if module else "warn",
+            "monitor.dashboard module found" if module else "dashboard module not confirmed",
+            "" if module else "检查 ExecStart 引号及 -m monitor.dashboard 参数",
+        ))
+        for name, value, hint in (
+            ("service_execstart_python", python_path, "检查启动程序及 Python 解释器路径"),
+            ("service_execstart_config", config_from_exec, "检查 --config 指向的 config.yaml 是否存在"),
+        ):
+            if value:
+                exists = _safe_exists(Path(value))
+                checks.append(_check(name, "ok" if exists else "warn",
+                                     "path exists" if exists else "path not found or inaccessible",
+                                     "" if exists else hint))
 
     service_env_files = values.get("EnvironmentFile") or []
     effective_env = Path(service_env_files[-1].lstrip("-") if service_env_files else str(env_path))
@@ -285,7 +325,7 @@ def check_systemd_service_file(service_file: Path, env_path: Path) -> list[Docto
     if path_lines:
         service_path = path_lines[-1].split("=", 1)[1]
         missing_dirs = [item for item in ["/usr/bin", "/usr/local/bin"] if item not in service_path]
-        checks.append(_check("service_path", "ok" if not missing_dirs else "warn", service_path, "PATH 建议包含 /usr/bin 和 /usr/local/bin" if missing_dirs else ""))
+        checks.append(_check("service_path", "ok" if not missing_dirs else "warn", "required directories missing" if missing_dirs else "required directories present", "PATH 建议包含 /usr/bin 和 /usr/local/bin" if missing_dirs else ""))
     else:
         checks.append(_check("service_path", "warn", "Environment=PATH not set", "建议添加系统 PATH，确保 nvidia-smi/dcgmi/ps 可被 systemd 找到"))
 
@@ -323,16 +363,16 @@ def run_doctor(
         checks.append(_check("python_dependencies", "error", str(exc), "运行 pip install -r requirements.txt"))
 
     config = None
-    if config_path.exists():
-        try:
-            config = load_config(config_path)
-            checks.append(_check("config", "ok", str(config_path)))
-        except ConfigError as exc:
-            checks.append(_check("config", "error", str(exc), f"检查 {config_path}"))
-        except Exception as exc:  # noqa: BLE001
-            checks.append(_check("config", "error", str(exc), f"检查 {config_path}"))
-    else:
+    try:
+        config = load_config(config_path)
+    except FileNotFoundError:
         checks.append(_check("config", "warn", f"{config_path} not found", "先运行 python -m monitor.init_config"))
+    except (OSError, UnicodeError):
+        checks.append(_check("config", "error", f"{config_path} unreadable", "检查配置文件路径、读取权限和 UTF-8 编码"))
+    except Exception:  # YAML and validation errors can include sensitive configuration values.
+        checks.append(_check("config", "error", f"{config_path} invalid", "检查 YAML 语法、字段类型和配置取值"))
+    else:
+        checks.append(_check("config", "ok", str(config_path)))
 
     env_values, env_check = _check_env_file(env_path, "env_file")
     checks.append(env_check)

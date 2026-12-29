@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 import io
 import subprocess
@@ -128,6 +129,14 @@ class PublishTest(unittest.TestCase):
 
 class PhoneAccessTest(AsyncHTTPTestCase):
     host = "example.tail123.ts.net"
+
+    def setUp(self):
+        # Avoid the Proactor helper thread during Tornado test teardown on Windows.
+        if sys.platform == "win32":
+            with patch.object(asyncio, "new_event_loop", asyncio.SelectorEventLoop):
+                super().setUp()
+        else:
+            super().setUp()
 
     def get_app(self):
         return phone.application(self.host, b"example-test-only")

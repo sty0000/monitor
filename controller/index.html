@@ -33,7 +33,7 @@ select,#plans input{background:#10191f;color:#eee;border:1px solid #42535e;borde
 <div id="grid"></div>
 <details open><summary>事件记录</summary><div id="events"></div></details>
 <details><summary>企业微信推送记录　<small id="deliveryCount"></small></summary><div id="deliveryLog"></div></details>
-<footer>每分钟采集一次 · 计算 ETA 按最近 15–30 分钟的纯训练均速估算。墙钟 ETA 另计计划内的验证和保存，按本次运行的历史均值估算，不预测未来停机。验证已含的保存只计一次。<br> 曲线显示最近 120 次有效采样的 <span class="good">最高 GPU 利用率</span> 和 <span class="bad">最高温度</span> · 磁盘告警按主目录所在分区 ≥95% 触发，卡片下方展示各挂载盘详情 · 仅监控，不操作训练</footer>
+<footer>每分钟采集一次 · 计算 ETA 按最近 15–30 分钟的纯训练均速估算。墙钟 ETA 另计计划内的验证和保存，不预测未来停机。续训后首次验证完成前，可参考同一实验的历史验证耗时。验证已含的保存只计一次。<br> 曲线显示最近 120 次有效采样的 <span class="good">最高 GPU 利用率</span> 和 <span class="bad">最高温度</span> · 磁盘告警按主目录所在分区 ≥95% 触发，卡片下方展示各挂载盘详情 · 仅监控，不操作训练</footer>
 <button id="stop" disabled onclick="if(confirm('停止本机监控和通知？服务器训练不受影响。'))post('/stop')">停止后台监控</button>
 </main>
 <dialog id="dlg"><header><b>企业微信群机器人</b><button onclick="dlg.close()">关闭</button></header><p>粘贴群机器人的 Webhook 地址或 key。点击下方按钮会向群内发送测试消息，成功后在本机加密保存，并推送当前告警。</p>
@@ -458,7 +458,14 @@ const taskHtml=(t,offline,gpus)=>{
  if(show&&t.pending_overhead==='validation')detail.push('<b class="good">验证中'+(plan.kind==='driver'&&t.pids?.length>1?' · GPU 0 验证，其余卡等待':'')+'</b>')
  else if(show&&possibleValidation(t,gpus))detail.push('<b class="eta">可能正在验证 · 根据进度和单卡高负载推测</b>')
  if(show&&t.compute_eta_seconds!=null){
-  if(!missing.length&&Number.isFinite(t.wall_eta_seconds))detail.push('<b>'+(t.queue_tag?'本组':'')+'预计完成 '+stamp(t.sample_at+t.wall_eta_seconds)+'</b>')
+  if(!missing.length&&Number.isFinite(t.wall_eta_seconds)){
+   detail.push('<b>'+(t.queue_tag?'本组':'')+'预计完成 '+stamp(t.sample_at+t.wall_eta_seconds)+'</b>')
+   // Older controllers keep the sample count but omit the explicit source.
+   const borrowed=plan.kind==='basic'&&t.validation_last_step==null&&t.validation_last_at==null&&
+      Number.isFinite(t.validation_avg_seconds)&&t.validation_avg_seconds>0
+   const history=t.validation_history_samples??(borrowed?t.validation_samples:0)
+   if(Number.isSafeInteger(history)&&history>0)detail.push('参考同一实验的 '+history+' 次历史验证')
+  }
   if(unit>1&&Number.isFinite(t.remaining_updates))detail.push('剩余 '+Math.ceil(t.remaining_updates).toLocaleString('zh-CN')+' 次更新 · 每次 '+esc(unit)+' 微步')
   const val=cost(t.remaining_validations,t.validation_avg_seconds,t.validation_eta_seconds,plan.combined?'验证含保存':'验证')
   const save=cost(t.remaining_saves,t.save_avg_seconds,t.save_eta_seconds,plan.estimate_save?'额外保存（估）':'额外保存')
