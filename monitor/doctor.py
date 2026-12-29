@@ -49,17 +49,24 @@ def _run_command(command: list[str], timeout_seconds: int = 5) -> tuple[bool, st
     return completed.returncode == 0, output
 
 
-def _read_env_file(path: Path) -> dict[str, str]:
+def _check_env_file(path: Path, name: str) -> tuple[dict[str, str], DoctorCheck]:
+    try:
+        contents = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, _check(name, "warn", f"{path} not found", "检查 EnvironmentFile 路径")
+    except (OSError, UnicodeError):
+        return {}, _check(name, "warn", f"{path} unreadable", "检查环境文件的访问权限和 UTF-8 编码")
+
     values: dict[str, str] = {}
-    if not path.exists():
-        return values
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in contents.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, value = line.split("=", 1)
         values[key.strip()] = value.strip().strip('"').strip("'")
-    return values
+    if not values.get("GPU_MONITOR_DASHBOARD_AUTH_TOKEN"):
+        return values, _check(name, "warn", str(path), "设置 GPU_MONITOR_DASHBOARD_AUTH_TOKEN")
+    return values, _check(name, "ok", str(path))
 
 
 def _port_is_open(host: str, port: int, timeout_seconds: float = 1.0) -> bool:
@@ -110,8 +117,6 @@ def _http_status(url: str, token: str = "", timeout_seconds: float = 3.0) -> tup
 
 def _parse_service_file(path: Path) -> dict[str, list[str]]:
     values: dict[str, list[str]] = {}
-    if not path.exists():
-        return values
     for raw_line in path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
@@ -161,7 +166,11 @@ def check_systemd_runtime(service_name: str, service_file: Path) -> list[DoctorC
     summary = " ".join(f"{key}={values.get(key, '')}" for key in ["MainPID", "ExecMainStatus", "Result", "FragmentPath"] if key in values)
     checks.append(_check("systemd_show", "ok", summary or "systemctl show ok"))
 
-    file_values = _parse_service_file(service_file)
+    try:
+        file_values = _parse_service_file(service_file)
+    except (OSError, UnicodeError):
+        checks.append(_check("service_runtime_comparison", "warn", f"cannot read {service_file}", "无法对比运行时与 service 文件，请检查文件路径和权限"))
+        return checks
     comparisons = {"WorkingDirectory": "service_runtime_working_directory", "User": "service_runtime_user", "Group": "service_runtime_group"}
     for key, check_name in comparisons.items():
         runtime_value = values.get(key, "")
@@ -172,7 +181,7 @@ def check_systemd_runtime(service_name: str, service_file: Path) -> list[DoctorC
             checks.append(_check(check_name, "ok", runtime_value or file_value))
 
     runtime_fragment = values.get("FragmentPath", "")
-    if runtime_fragment and service_file.exists() and Path(runtime_fragment) != service_file:
+    if runtime_fragment and Path(runtime_fragment) != service_file:
         checks.append(_check("service_fragment_path", "warn", runtime_fragment, f"当前检查文件是 {service_file}"))
     return checks
 
@@ -232,9 +241,12 @@ def _safe_is_dir(path: Path) -> bool:
 
 def check_systemd_service_file(service_file: Path, env_path: Path) -> list[DoctorCheck]:
     checks: list[DoctorCheck] = []
-    if not _safe_exists(service_file):
+    try:
+        values = _parse_service_file(service_file)
+    except FileNotFoundError:
         return [_check("systemd_service_file", "warn", f"{service_file} not found", "如果使用 systemd，请确认 service 已安装")]
-    values = _parse_service_file(service_file)
+    except (OSError, UnicodeError):
+        return [_check("systemd_service_file", "warn", f"{service_file} unreadable", "检查 service 文件的访问权限和 UTF-8 编码")]
     checks.append(_check("systemd_service_file", "ok", str(service_file)))
 
     working_directory = _first_service_value(values, "WorkingDirectory")
@@ -242,7 +254,8 @@ def check_systemd_service_file(service_file: Path, env_path: Path) -> list[Docto
         wd = Path(working_directory)
         if _safe_exists(wd) and _safe_is_dir(wd):
             package_dir = wd / "monitor"
-            checks.append(_check("service_working_directory", "ok" if _safe_exists(package_dir) else "warn", working_directory, "WorkingDirectory 下应包含 monitor package" if not _safe_exists(package_dir) else ""))
+            package_exists = _safe_exists(package_dir)
+            checks.append(_check("service_working_directory", "ok" if package_exists else "warn", working_directory, "WorkingDirectory 下应包含 monitor package" if not package_exists else ""))
         else:
             checks.append(_check("service_working_directory", "warn", f"{working_directory} not found or inaccessible", "检查 WorkingDirectory 是否为项目目录及访问权限"))
     else:
@@ -264,12 +277,8 @@ def check_systemd_service_file(service_file: Path, env_path: Path) -> list[Docto
 
     service_env_files = values.get("EnvironmentFile") or []
     effective_env = Path(service_env_files[-1].lstrip("-") if service_env_files else str(env_path))
-    if _safe_exists(effective_env):
-        env_values = _read_env_file(effective_env)
-        token_present = bool(env_values.get("GPU_MONITOR_DASHBOARD_AUTH_TOKEN"))
-        checks.append(_check("service_environment_file", "ok" if token_present else "warn", str(effective_env), "设置 GPU_MONITOR_DASHBOARD_AUTH_TOKEN" if not token_present else ""))
-    else:
-        checks.append(_check("service_environment_file", "warn", f"{effective_env} not found", "检查 EnvironmentFile 路径"))
+    _, env_check = _check_env_file(effective_env, "service_environment_file")
+    checks.append(env_check)
 
     env_lines = values.get("Environment") or []
     path_lines = [line for line in env_lines if line.startswith("PATH=")]
@@ -325,12 +334,8 @@ def run_doctor(
     else:
         checks.append(_check("config", "warn", f"{config_path} not found", "先运行 python -m monitor.init_config"))
 
-    env_values = _read_env_file(env_path)
-    if env_path.exists():
-        has_token = bool(env_values.get("GPU_MONITOR_DASHBOARD_AUTH_TOKEN"))
-        checks.append(_check("env_file", "ok" if has_token else "warn", str(env_path), "设置 GPU_MONITOR_DASHBOARD_AUTH_TOKEN" if not has_token else ""))
-    else:
-        checks.append(_check("env_file", "warn", f"{env_path} not found", "如果使用 systemd，请安装到 /etc/default/gpu-monitor"))
+    env_values, env_check = _check_env_file(env_path, "env_file")
+    checks.append(env_check)
 
     checks.extend(check_systemd_service_file(service_file, env_path))
     if not skip_systemd_checks:
